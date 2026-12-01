@@ -1,0 +1,5 @@
+{
+  "name": "RTEngine v2",
+  "description": "Real-time GPU Monte Carlo Path Tracer with BVH acceleration, adaptive variance sampling, chromatic dispersion, clearcoat PBR, and depth of field.",
+  "requestFramePermissions": []
+}
