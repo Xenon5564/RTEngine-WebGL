@@ -30,17 +30,41 @@ import {
 import { parseOBJ } from './engine/objLoader';
 import { PathTracerGL } from './engine/pathTracerGL';
 import { DecodedHDRI, decodeHDRIFile } from './engine/hdriLoader';
-import { decodeImageToTextureLayer, MAX_TEXTURE_LAYERS } from './engine/textureRegistry';
+import {
+  computeTextureHash,
+  createPreviewThumbnailFromPng,
+  decodeImageToTextureLayer,
+  encodeTextureLayerToPng,
+  MAX_TEXTURE_LAYERS,
+  rgbaToPreviewDataUrl,
+  TEXTURE_ARRAY_SIZE,
+} from './engine/textureRegistry';
+import { generateFlakeNormalMapRgba } from './engine/flakeNormalGenerator';
+import {
+  encodeRtmatBinary,
+  extractMaterialPatchFromObject,
+  parseRtmatBinary,
+  RtmatEncodeTextureInput,
+  sanitizeRtmatFilename,
+} from './engine/rtmatFormat';
+import {
+  CustomMaterialPreset,
+  CustomTextureAsset,
+  deleteCustomMaterialPreset,
+  loadCustomMaterialPresets,
+  saveCustomMaterialPreset,
+} from './engine/customPresetStore';
 import {
   loadSavedSnapshots,
   parseSceneDocument,
   persistSavedSnapshots,
   serializeSceneDocument,
 } from './engine/sceneSerializer';
-import { resolveEffectiveMaterial } from './engine/materialUtils';
+import { isMaterialFeatureEnabled, resolveEffectiveMaterial } from './engine/materialUtils';
 import { MAX_RENDER_DIM, resolveTargetResolution } from './engine/resolutionUtils';
 import { estimateEffectiveRaysPerSecond } from './engine/profilerUtils';
 import { SceneInspectorPanel } from './components/SceneInspectorPanel';
+import { RtmatFeedback } from './components/MaterialPresetLibrary';
 import { RenderSettingsPanel } from './components/RenderSettingsPanel';
 import { ProfilerOverlay } from './components/ProfilerOverlay';
 import { ViewportGizmo } from './components/ViewportGizmo';
@@ -133,6 +157,9 @@ export function App() {
   const frameHistoryRef = useRef<number[]>([]);
   const customHdriRef = useRef<DecodedHDRI | null>(null);
   const uploadedTexturePixelsRef = useRef<Map<string, Uint8Array>>(new Map());
+  const textureHashToLayerRef = useRef<Map<string, number>>(new Map());
+  const textureLayerLastUsedRef = useRef<Map<string, number>>(new Map());
+  const textureUseCounterRef = useRef(0);
   const isCameraMovingRef = useRef(false);
   const sahRefitDirtyRef = useRef(false);
   const motionTimeoutRef = useRef<number | null>(null);
@@ -140,9 +167,14 @@ export function App() {
   const [activeSceneId, setActiveSceneId] = useState<string>(INITIAL_PRESET.id);
   const [customSceneName, setCustomSceneName] = useState<string | null>(null);
   const [savedSnapshots, setSavedSnapshots] = useState<ScenePreset[]>(() => loadSavedSnapshots());
+  const [customPresets, setCustomPresets] = useState<CustomMaterialPreset[]>([]);
+  const [rtmatBusy, setRtmatBusy] = useState(false);
+  const [rtmatFeedback, setRtmatFeedback] = useState<RtmatFeedback | null>(null);
   const [uploadedTextures, setUploadedTextures] = useState<
     Record<TextureChannel, UploadedTextureEntry[]>
   >(INITIAL_UPLOADED_TEXTURES);
+  const uploadedTexturesRef = useRef(uploadedTextures);
+  uploadedTexturesRef.current = uploadedTextures;
   const [hdriLoading, setHdriLoading] = useState(false);
   const [hdriError, setHdriError] = useState<string | null>(null);
   const [objects, setObjects] = useState<SceneObject[]>(() =>
@@ -308,6 +340,18 @@ export function App() {
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    loadCustomMaterialPresets().then((loaded) => {
+      if (active && loaded.length > 0) {
+        setCustomPresets(loaded);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const triggerMotionPreview = useCallback(() => {
@@ -595,6 +639,137 @@ export function App() {
     });
   };
 
+  const allocateWritableTextureLayer = useCallback((channel: TextureChannel): number => {
+    const existingIds = new Set(uploadedTexturesRef.current[channel].map((e) => e.id));
+    for (let id = 1; id < MAX_TEXTURE_LAYERS; id++) {
+      if (!existingIds.has(id)) {
+        return id;
+      }
+    }
+
+    const activeIds = new Set<number>();
+    for (const obj of objectsRef.current) {
+      const mapId =
+        channel === 'albedo'
+          ? obj.albedoMapId
+          : channel === 'normal'
+            ? obj.normalMapId
+            : channel === 'roughness'
+              ? obj.roughnessMapId
+              : obj.metallicMapId;
+      if (mapId > 0) activeIds.add(mapId);
+    }
+
+    let bestUnused = -1;
+    let bestUnusedAge = Infinity;
+    let oldestAny = 1;
+    let oldestAnyAge = Infinity;
+    for (let id = 1; id < MAX_TEXTURE_LAYERS; id++) {
+      const age = textureLayerLastUsedRef.current.get(`${channel}:${id}`) ?? 0;
+      if (!activeIds.has(id) && age < bestUnusedAge) {
+        bestUnusedAge = age;
+        bestUnused = id;
+      }
+      if (age < oldestAnyAge) {
+        oldestAnyAge = age;
+        oldestAny = id;
+      }
+    }
+    return bestUnused >= 1 ? bestUnused : oldestAny;
+  }, []);
+
+  const registerTextureLayerInState = useCallback(
+    (
+      channel: TextureChannel,
+      layerId: number,
+      name: string,
+      rgba: Uint8Array,
+      previewUrl: string,
+      hash?: string
+    ) => {
+      uploadedTexturePixelsRef.current.set(`${channel}:${layerId}`, rgba);
+      textureLayerLastUsedRef.current.set(`${channel}:${layerId}`, ++textureUseCounterRef.current);
+      if (hash) {
+        for (const [key, val] of textureHashToLayerRef.current.entries()) {
+          if (key.startsWith(`${channel}:`) && val === layerId) {
+            textureHashToLayerRef.current.delete(key);
+          }
+        }
+        textureHashToLayerRef.current.set(`${channel}:${hash}`, layerId);
+      }
+
+      engineRef.current?.uploadSurfaceTextureLayer(channel, layerId, rgba);
+
+      const entry: UploadedTextureEntry = {
+        id: layerId,
+        channel,
+        name,
+        previewUrl,
+      };
+      const prevList = uploadedTexturesRef.current[channel];
+      const hasExisting = prevList.some((item) => item.id === layerId);
+      const updatedList = hasExisting
+        ? prevList.map((item) => (item.id === layerId ? entry : item))
+        : [...prevList, entry];
+      const nextState = { ...uploadedTexturesRef.current, [channel]: updatedList };
+      uploadedTexturesRef.current = nextState;
+      setUploadedTextures(nextState);
+    },
+    []
+  );
+
+  const ensureCustomTextureLayer = useCallback(
+    async (channel: TextureChannel, asset: CustomTextureAsset): Promise<number> => {
+      const hashKey = `${channel}:${asset.hash}`;
+      const existingLayer = textureHashToLayerRef.current.get(hashKey);
+      if (
+        existingLayer !== undefined &&
+        uploadedTexturePixelsRef.current.has(`${channel}:${existingLayer}`)
+      ) {
+        textureLayerLastUsedRef.current.set(
+          `${channel}:${existingLayer}`,
+          ++textureUseCounterRef.current
+        );
+        return existingLayer;
+      }
+
+      const copy = new Uint8Array(asset.pngBytes.byteLength);
+      copy.set(asset.pngBytes);
+      const blob = new Blob([copy.buffer], { type: 'image/png' });
+      const decoded = await decodeImageToTextureLayer(blob);
+      const layerId = allocateWritableTextureLayer(channel);
+      registerTextureLayerInState(
+        channel,
+        layerId,
+        asset.name,
+        decoded.rgba,
+        asset.previewUrl || decoded.previewUrl,
+        asset.hash
+      );
+      return layerId;
+    },
+    [allocateWritableTextureLayer, registerTextureLayerInState]
+  );
+
+  const getChannelLayerPixels = useCallback(
+    async (channel: TextureChannel, layerId: number): Promise<Uint8Array | null> => {
+      const key = `${channel}:${layerId}`;
+      const cached = uploadedTexturePixelsRef.current.get(key);
+      if (cached) return cached;
+
+      if (layerId === 0) {
+        const defaultEntry = INITIAL_UPLOADED_TEXTURES[channel].find((e) => e.id === 0);
+        if (defaultEntry?.previewUrl) {
+          const decoded = await decodeImageToTextureLayer(defaultEntry.previewUrl);
+          uploadedTexturePixelsRef.current.set(key, decoded.rgba);
+          return decoded.rgba;
+        }
+      }
+      return null;
+    },
+    []
+  );
+
   const handleUploadSurfaceTexture = async (
     objectId: string,
     channel: TextureChannel,
@@ -602,30 +777,23 @@ export function App() {
   ) => {
     try {
       const decoded = await decodeImageToTextureLayer(file);
-      const existing = uploadedTextures[channel];
-      const nextId =
-        existing.length < MAX_TEXTURE_LAYERS
-          ? existing.length
-          : 1 + (existing.length % (MAX_TEXTURE_LAYERS - 1));
       const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Texture';
+      const hash = computeTextureHash(decoded.rgba);
+      const existingLayer = textureHashToLayerRef.current.get(`${channel}:${hash}`);
+      const nextId =
+        existingLayer !== undefined &&
+        uploadedTexturePixelsRef.current.has(`${channel}:${existingLayer}`)
+          ? existingLayer
+          : allocateWritableTextureLayer(channel);
 
-      uploadedTexturePixelsRef.current.set(`${channel}:${nextId}`, decoded.rgba);
-      engineRef.current?.uploadSurfaceTextureLayer(channel, nextId, decoded.rgba);
-
-      setUploadedTextures((prev) => {
-        const list = prev[channel];
-        const entry: UploadedTextureEntry = {
-          id: nextId,
-          channel,
-          name: cleanName,
-          previewUrl: decoded.previewUrl,
-        };
-        const updatedList =
-          nextId < list.length
-            ? list.map((item, idx) => (idx === nextId ? entry : item))
-            : [...list, entry];
-        return { ...prev, [channel]: updatedList };
-      });
+      registerTextureLayerInState(
+        channel,
+        nextId,
+        cleanName,
+        decoded.rgba,
+        decoded.previewUrl,
+        hash
+      );
 
       const targetObj = objectsRef.current.find((o) => o.id === objectId);
       const shouldResetDefaultTint =
@@ -653,6 +821,41 @@ export function App() {
     } catch (err) {
       console.error('Failed to decode surface texture:', err);
     }
+  };
+
+  const handleGenerateFlakeNormalMap = async (objectId: string) => {
+    const targetObj = objectsRef.current.find((o) => o.id === objectId);
+    if (!targetObj) return null;
+
+    const rgba = generateFlakeNormalMapRgba(
+      {
+        flakeAmount: targetObj.flakeAmount,
+        flakeScale: targetObj.flakeScale,
+        flakeIrregularity: targetObj.flakeIrregularity ?? 0.85,
+        flakeNormalStrength: targetObj.flakeNormalStrength ?? 1.0,
+      },
+      TEXTURE_ARRAY_SIZE
+    );
+    const hash = computeTextureHash(rgba);
+    const existingLayer = textureHashToLayerRef.current.get(`normal:${hash}`);
+    const nextId =
+      existingLayer !== undefined &&
+      uploadedTexturePixelsRef.current.has(`normal:${existingLayer}`)
+        ? existingLayer
+        : allocateWritableTextureLayer('normal');
+
+    const previewUrl = rgbaToPreviewDataUrl(rgba, TEXTURE_ARRAY_SIZE);
+    const cleanLabel = `${targetObj.name} Flake Normals`.trim();
+    registerTextureLayerInState('normal', nextId, cleanLabel, rgba, previewUrl, hash);
+
+    const pngBytes = await encodeTextureLayerToPng(rgba, TEXTURE_ARRAY_SIZE);
+    const filename = `${sanitizeRtmatFilename(targetObj.name || 'flakes')}_flake_normal.png`;
+    return {
+      layerId: nextId,
+      previewUrl,
+      pngBytes,
+      filename,
+    };
   };
 
   const handleUploadHDRI = async (file: File) => {
@@ -766,6 +969,182 @@ export function App() {
       }
       return next;
     });
+  };
+
+  const handleApplyCustomPreset = async (id: string, preset: CustomMaterialPreset) => {
+    setRtmatBusy(true);
+    try {
+      const resolvedMapIds: Partial<SceneObject> = {
+        albedoMapId: -1,
+        normalMapId: -1,
+        roughnessMapId: -1,
+        metallicMapId: -1,
+      };
+      const channels: TextureChannel[] = ['albedo', 'normal', 'roughness', 'metallic'];
+      let embeddedCount = 0;
+
+      for (const ch of channels) {
+        const asset = preset.textures[ch];
+        if (!asset) continue;
+        const layerId = await ensureCustomTextureLayer(ch, asset);
+        embeddedCount += 1;
+        if (ch === 'albedo') resolvedMapIds.albedoMapId = layerId;
+        if (ch === 'normal') resolvedMapIds.normalMapId = layerId;
+        if (ch === 'roughness') resolvedMapIds.roughnessMapId = layerId;
+        if (ch === 'metallic') resolvedMapIds.metallicMapId = layerId;
+      }
+
+      handleApplyMaterialPreset(id, {
+        ...preset.patch,
+        ...resolvedMapIds,
+        enableSurfaceMaps:
+          embeddedCount > 0 ? (preset.patch.enableSurfaceMaps ?? true) : false,
+      });
+    } catch (err) {
+      setRtmatFeedback({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Failed to load embedded textures from custom preset.',
+      });
+    } finally {
+      setRtmatBusy(false);
+    }
+  };
+
+  const handleExportRtmat = async (objectId: string) => {
+    const obj = objectsRef.current.find((o) => o.id === objectId);
+    if (!obj) return;
+
+    setRtmatBusy(true);
+    setRtmatFeedback(null);
+    try {
+      const materialPatch = extractMaterialPatchFromObject(obj);
+      const surfaceMapsEnabled = isMaterialFeatureEnabled(obj, 'surfaceMaps');
+      const textures: Partial<Record<TextureChannel, RtmatEncodeTextureInput>> = {};
+
+      if (surfaceMapsEnabled) {
+        const slotMap: [TextureChannel, number][] = [
+          ['albedo', obj.albedoMapId],
+          ['normal', obj.normalMapId],
+          ['roughness', obj.roughnessMapId],
+          ['metallic', obj.metallicMapId],
+        ];
+        for (const [channel, mapId] of slotMap) {
+          if (mapId < 0) continue;
+          const rgba = await getChannelLayerPixels(channel, mapId);
+          if (!rgba) continue;
+          const pngBytes = await encodeTextureLayerToPng(rgba);
+          const entry = uploadedTexturesRef.current[channel].find((e) => e.id === mapId);
+          textures[channel] = {
+            name: entry?.name || `${obj.name} ${channel}`,
+            pngBytes,
+          };
+        }
+      }
+
+      const binary = encodeRtmatBinary({
+        name: obj.name,
+        material: materialPatch,
+        textures,
+      });
+      const exactBuffer = new Uint8Array(binary.byteLength);
+      exactBuffer.set(binary);
+      const blob = new Blob([exactBuffer.buffer], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      const filename = `${sanitizeRtmatFilename(obj.name)}.rtmat`;
+      link.download = filename;
+      link.click();
+      URL.revokeObjectURL(url);
+
+      const texCount = Object.keys(textures).length;
+      setRtmatFeedback({
+        kind: 'success',
+        message:
+          texCount > 0
+            ? `Exported "${filename}" with ${texCount} lossless 1024×1024 PNG map${texCount > 1 ? 's' : ''}.`
+            : `Exported "${filename}".`,
+      });
+    } catch (err) {
+      setRtmatFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to export .RTMAT material.',
+      });
+    } finally {
+      setRtmatBusy(false);
+    }
+  };
+
+  const handleImportRtmat = async (file: File): Promise<boolean> => {
+    setRtmatBusy(true);
+    setRtmatFeedback(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      const decoded = parseRtmatBinary(new Uint8Array(buffer));
+
+      const textures: Partial<Record<TextureChannel, CustomTextureAsset>> = {};
+      const channels: TextureChannel[] = ['albedo', 'normal', 'roughness', 'metallic'];
+      for (const ch of channels) {
+        const tex = decoded.textures[ch];
+        if (!tex) continue;
+        const previewUrl = await createPreviewThumbnailFromPng(tex.pngBytes);
+        textures[ch] = {
+          name: tex.name,
+          pngBytes: tex.pngBytes,
+          previewUrl,
+          hash: computeTextureHash(tex.pngBytes),
+        };
+      }
+
+      const fallbackFileName = file.name.replace(/\.rtmat$/i, '').trim();
+      const displayName = decoded.name || fallbackFileName || 'Custom Material';
+
+      const preset: CustomMaterialPreset = {
+        id: `rtmat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: displayName,
+        category: 'Custom',
+        swatch: decoded.swatch,
+        createdAt: decoded.createdAt,
+        patch: decoded.materialPatch,
+        textures,
+      };
+
+      await saveCustomMaterialPreset(preset);
+      setCustomPresets((prev) => [preset, ...prev]);
+
+      const targetId = selectedObjectIdRef.current;
+      const hasSelectedObj =
+        targetId !== null && objectsRef.current.some((o) => o.id === targetId);
+      if (hasSelectedObj && targetId) {
+        await handleApplyCustomPreset(targetId, preset);
+        setRtmatFeedback({
+          kind: 'success',
+          message: `Imported "${preset.name}" into Custom and applied to selected object.`,
+        });
+      } else {
+        setRtmatFeedback({
+          kind: 'success',
+          message: `Imported "${preset.name}" into Custom presets.`,
+        });
+      }
+      return true;
+    } catch (err) {
+      setRtmatFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to import .RTMAT file.',
+      });
+      return false;
+    } finally {
+      setRtmatBusy(false);
+    }
+  };
+
+  const handleDeleteCustomPreset = (presetId: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== presetId));
+    deleteCustomMaterialPreset(presetId);
   };
 
   const handleAddObject = (meshType: BuiltinMeshType, customMesh?: MeshData) => {
@@ -1163,6 +1542,7 @@ export function App() {
             activeSceneId={activeSceneId}
             savedSnapshots={savedSnapshots}
             uploadedTextures={uploadedTextures}
+            customPresets={customPresets}
             onSelectScene={handleSelectScene}
             onCreateEmptyScene={handleCreateEmptyScene}
             onSaveSnapshot={handleSaveSnapshot}
@@ -1175,7 +1555,15 @@ export function App() {
             onUpdateMaterial={handleUpdateMaterial}
             onUpdateTransform={handleUpdateTransform}
             onApplyMaterialPreset={handleApplyMaterialPreset}
+            onApplyCustomPreset={handleApplyCustomPreset}
+            onExportRtmat={handleExportRtmat}
+            onImportRtmat={handleImportRtmat}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
+            rtmatBusy={rtmatBusy}
+            rtmatFeedback={rtmatFeedback}
+            onDismissRtmatFeedback={() => setRtmatFeedback(null)}
             onUploadSurfaceTexture={handleUploadSurfaceTexture}
+            onGenerateFlakeNormalMap={handleGenerateFlakeNormalMap}
             onAddObject={handleAddObject}
             onDuplicateObject={handleDuplicateObject}
             onDeleteObject={handleDeleteObject}
@@ -1249,10 +1637,18 @@ export function App() {
             stats={stats}
             isPaused={isPaused}
             selectedObject={selectedObject}
+            customPresets={customPresets}
             maxTextureSize={maxTextureSize}
             hdriLoading={hdriLoading}
             hdriError={hdriError}
             onApplyMaterialPreset={handleApplyMaterialPreset}
+            onApplyCustomPreset={handleApplyCustomPreset}
+            onExportRtmat={handleExportRtmat}
+            onImportRtmat={handleImportRtmat}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
+            rtmatBusy={rtmatBusy}
+            rtmatFeedback={rtmatFeedback}
+            onDismissRtmatFeedback={() => setRtmatFeedback(null)}
             onTogglePause={() => setIsPaused((p) => !p)}
             onResetAccumulator={() => engineRef.current?.clearAccumulator()}
             onResetCamera={handleResetCamera}

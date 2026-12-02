@@ -113,7 +113,10 @@ export interface SceneObject {
 
   // Metallic Micro-Flakes (Automotive Car Paint, Mineral)
   flakeAmount: number;           // 0..1 flake density
-  flakeScale: number;            // 10..200 spatial cell frequency
+  flakeScale: number;            // 10..600 micro-flake fineness
+  flakeColor: string;            // Hex color '#rrggbb' for metallic flake tint
+  flakeIrregularity: number;     // 0..1 (0 = uniform regular lattice, 1 = irregular warped shards)
+  flakeNormalStrength: number;   // 0..2 strength of generated flake normal map relief
 
   // Texture settings
   albedoMapId: number;

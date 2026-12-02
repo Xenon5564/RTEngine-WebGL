@@ -36,6 +36,9 @@ export interface EffectiveMaterialParams {
   anisotropyRotation: number;
   flakeAmount: number;
   flakeScale: number;
+  flakeColor: string;
+  flakeIrregularity: number;
+  flakeNormalStrength: number;
   translucency: number;
   retroreflection: number;
   emissionIntensity: number;
@@ -126,6 +129,9 @@ export function resolveEffectiveMaterial(obj: SceneObject): EffectiveMaterialPar
     anisotropyRotation: hasAniso ? obj.anisotropyRotation : 0.0,
     flakeAmount: hasFlakes ? obj.flakeAmount : 0.0,
     flakeScale: obj.flakeScale,
+    flakeColor: obj.flakeColor || '#e2e8f0',
+    flakeIrregularity: obj.flakeIrregularity ?? 0.85,
+    flakeNormalStrength: obj.flakeNormalStrength ?? 1.0,
     translucency: hasTranslucency ? obj.translucency : 0.0,
     retroreflection: hasRetro ? obj.retroreflection : 0.0,
     emissionIntensity: hasEmission ? obj.emissionIntensity : 0.0,

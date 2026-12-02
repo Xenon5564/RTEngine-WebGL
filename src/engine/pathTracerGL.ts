@@ -145,6 +145,7 @@ export class PathTracerGL {
   private totalLightFlux = 0;
 
   private surfaceMapsTex: WebGLTexture;
+  private surfaceTexSize = TEXTURE_ARRAY_SIZE;
   private envTex: WebGLTexture;
   private envCdfTex: WebGLTexture;
   private nishitaSkyTex: WebGLTexture;
@@ -223,6 +224,7 @@ export class PathTracerGL {
     this.nodesTex = this.createDataTexture();
     this.lightsTex = this.createDataTexture();
 
+    this.surfaceTexSize = this.isSoftwareGl ? 256 : TEXTURE_ARRAY_SIZE;
     this.surfaceMapsTex = this.createSurfaceTextureArray();
     this.envTex = this.createPlaceholderEnvTex();
     this.envCdfTex = this.createPlaceholderCdfTex();
@@ -312,38 +314,46 @@ export class PathTracerGL {
   private createSurfaceTextureArray(): WebGLTexture {
     const gl = this.gl;
     const tex = gl.createTexture()!;
+    const size = this.surfaceTexSize;
     const totalLayers = MAX_TEXTURE_LAYERS * 4; // 64 layers (16 per PBR channel)
-    const levels = Math.floor(Math.log2(TEXTURE_ARRAY_SIZE)) + 1;
+    const useMipmaps = !this.isSoftwareGl;
+    const levels = useMipmaps ? Math.floor(Math.log2(size)) + 1 : 1;
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
     gl.texStorage3D(
       gl.TEXTURE_2D_ARRAY,
       levels,
       gl.RGBA8,
-      TEXTURE_ARRAY_SIZE,
-      TEXTURE_ARRAY_SIZE,
+      size,
+      size,
       totalLayers
     );
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(
+      gl.TEXTURE_2D_ARRAY,
+      gl.TEXTURE_MIN_FILTER,
+      useMipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR
+    );
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
 
     // Initialize neutral defaults for layer 0 of each channel
-    const white = new Uint8Array(TEXTURE_ARRAY_SIZE * TEXTURE_ARRAY_SIZE * 4);
+    const white = new Uint8Array(size * size * 4);
     white.fill(255);
-    const flatNorm = new Uint8Array(TEXTURE_ARRAY_SIZE * TEXTURE_ARRAY_SIZE * 4);
-    for (let i = 0; i < TEXTURE_ARRAY_SIZE * TEXTURE_ARRAY_SIZE; i++) {
+    const flatNorm = new Uint8Array(size * size * 4);
+    for (let i = 0; i < size * size; i++) {
       flatNorm[i * 4 + 0] = 128;
       flatNorm[i * 4 + 1] = 128;
       flatNorm[i * 4 + 2] = 255;
       flatNorm[i * 4 + 3] = 255;
     }
 
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, TEXTURE_ARRAY_SIZE, TEXTURE_ARRAY_SIZE, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS, TEXTURE_ARRAY_SIZE, TEXTURE_ARRAY_SIZE, 1, gl.RGBA, gl.UNSIGNED_BYTE, flatNorm);
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS * 2, TEXTURE_ARRAY_SIZE, TEXTURE_ARRAY_SIZE, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS * 3, TEXTURE_ARRAY_SIZE, TEXTURE_ARRAY_SIZE, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
-    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, flatNorm);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS * 2, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, MAX_TEXTURE_LAYERS * 3, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, white);
+    if (useMipmaps) {
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    }
     return tex;
   }
 
@@ -373,12 +383,12 @@ export class PathTracerGL {
   }
 
   private loadImageTextures() {
-    decodeImageToTextureLayer('/assets/images.jpeg')
+    decodeImageToTextureLayer('/assets/images.jpeg', this.surfaceTexSize)
       .then((decoded) => {
         if (!this.isDisposed) this.uploadSurfaceTextureLayer('albedo', 0, decoded.rgba);
       })
       .catch(() => {});
-    decodeImageToTextureLayer('/assets/NormalMap.png')
+    decodeImageToTextureLayer('/assets/NormalMap.png', this.surfaceTexSize)
       .then((decoded) => {
         if (!this.isDisposed) this.uploadSurfaceTextureLayer('normal', 0, decoded.rgba);
       })
@@ -387,6 +397,29 @@ export class PathTracerGL {
 
   public uploadSurfaceTextureLayer(channel: TextureChannel, layerIndex: number, rgba: Uint8Array) {
     if (this.isDisposed) return;
+    const size = this.surfaceTexSize;
+    let uploadPixels = rgba;
+    const expectedSizeBytes = size * size * 4;
+    if (rgba.byteLength !== expectedSizeBytes) {
+      const srcSide = Math.round(Math.sqrt(rgba.byteLength / 4));
+      if (srcSide > 0 && srcSide * srcSide * 4 === rgba.byteLength) {
+        const resampled = new Uint8Array(expectedSizeBytes);
+        for (let y = 0; y < size; y++) {
+          const sy = Math.min(srcSide - 1, Math.floor((y * srcSide) / size));
+          for (let x = 0; x < size; x++) {
+            const sx = Math.min(srcSide - 1, Math.floor((x * srcSide) / size));
+            const srcIdx = (sy * srcSide + sx) * 4;
+            const dstIdx = (y * size + x) * 4;
+            resampled[dstIdx] = rgba[srcIdx];
+            resampled[dstIdx + 1] = rgba[srcIdx + 1];
+            resampled[dstIdx + 2] = rgba[srcIdx + 2];
+            resampled[dstIdx + 3] = rgba[srcIdx + 3];
+          }
+        }
+        uploadPixels = resampled;
+      }
+    }
+
     const channelIdx =
       channel === 'albedo' ? 0 : channel === 'normal' ? 1 : channel === 'roughness' ? 2 : 3;
     const safeLayer = Math.max(0, Math.min(MAX_TEXTURE_LAYERS - 1, layerIndex));
@@ -399,14 +432,16 @@ export class PathTracerGL {
       0,
       0,
       zOffset,
-      TEXTURE_ARRAY_SIZE,
-      TEXTURE_ARRAY_SIZE,
+      size,
+      size,
       1,
       gl.RGBA,
       gl.UNSIGNED_BYTE,
-      rgba
+      uploadPixels
     );
-    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    if (!this.isSoftwareGl) {
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    }
     this.hasPrevFrame = false;
     this.clearAccumulator();
   }

@@ -44,12 +44,14 @@ import {
   FeatureSwitchCard,
   TooltipSlider,
 } from './InspectorPrimitives';
-import { MaterialPresetLibrary } from './MaterialPresetLibrary';
+import { MaterialPresetLibrary, RtmatFeedback } from './MaterialPresetLibrary';
+import { CustomMaterialPreset } from '../engine/customPresetStore';
 
 interface SceneInspectorPanelProps {
   activeSceneId: string;
   savedSnapshots: ScenePreset[];
   uploadedTextures: Record<TextureChannel, UploadedTextureEntry[]>;
+  customPresets: CustomMaterialPreset[];
   onSelectScene: (sceneId: string) => void;
   onCreateEmptyScene: () => void;
   onSaveSnapshot: (name: string) => void;
@@ -62,7 +64,20 @@ interface SceneInspectorPanelProps {
   onUpdateMaterial: (id: string, patch: Partial<SceneObject>) => void;
   onUpdateTransform: (id: string, patch: Partial<SceneObject>) => void;
   onApplyMaterialPreset: (id: string, patch: Partial<SceneObject>) => void;
+  onApplyCustomPreset: (id: string, preset: CustomMaterialPreset) => void;
+  onExportRtmat: (id: string) => void;
+  onImportRtmat: (file: File) => Promise<boolean>;
+  onDeleteCustomPreset: (presetId: string) => void;
+  rtmatBusy?: boolean;
+  rtmatFeedback?: RtmatFeedback | null;
+  onDismissRtmatFeedback?: () => void;
   onUploadSurfaceTexture: (objectId: string, channel: TextureChannel, file: File) => void;
+  onGenerateFlakeNormalMap: (objectId: string) => Promise<{
+    layerId: number;
+    previewUrl: string;
+    pngBytes: Uint8Array;
+    filename: string;
+  } | null>;
   onAddObject: (meshType: BuiltinMeshType, customMesh?: MeshData) => void;
   onDuplicateObject: (id: string) => void;
   onDeleteObject: (id: string) => void;
@@ -198,6 +213,7 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
   activeSceneId,
   savedSnapshots,
   uploadedTextures,
+  customPresets,
   onSelectScene,
   onCreateEmptyScene,
   onSaveSnapshot,
@@ -210,7 +226,15 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
   onUpdateMaterial,
   onUpdateTransform,
   onApplyMaterialPreset,
+  onApplyCustomPreset,
+  onExportRtmat,
+  onImportRtmat,
+  onDeleteCustomPreset,
+  rtmatBusy,
+  rtmatFeedback,
+  onDismissRtmatFeedback,
   onUploadSurfaceTexture,
+  onGenerateFlakeNormalMap,
   onAddObject,
   onDuplicateObject,
   onDeleteObject,
@@ -219,6 +243,14 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const [showSaveInput, setShowSaveInput] = useState(false);
   const [snapshotName, setSnapshotName] = useState('');
+  const [generatingFlakeNormal, setGeneratingFlakeNormal] = useState(false);
+  const [flakeNormalMapPreview, setFlakeNormalMapPreview] = useState<{
+    objectId: string;
+    layerId: number;
+    previewUrl: string;
+    pngBytes: Uint8Array;
+    filename: string;
+  } | null>(null);
   const selected = objects.find((o) => o.id === selectedObjectId) ?? null;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -566,17 +598,38 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
         </div>
       </div>
 
-      {/* Selected Object Inspector */}
+      {/* Selected Object Inspector & Material Presets */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3.5">
+        {/* 1. Material Preset Library (Always available for Custom .RTMAT import/browse) */}
+        <CollapsibleSection
+          title="Material Presets"
+          icon={<Palette className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
+          defaultOpen={true}
+        >
+          <MaterialPresetLibrary
+            selectedObject={selected}
+            customPresets={customPresets}
+            onApplyPreset={onApplyMaterialPreset}
+            onApplyCustomPreset={onApplyCustomPreset}
+            onExportRtmat={onExportRtmat}
+            onImportRtmat={onImportRtmat}
+            onDeleteCustomPreset={onDeleteCustomPreset}
+            rtmatBusy={rtmatBusy}
+            rtmatFeedback={rtmatFeedback}
+            onDismissFeedback={onDismissRtmatFeedback}
+            showHeader={false}
+          />
+        </CollapsibleSection>
+
         {!selected ? (
-          <div className="text-center py-8 text-xs text-zinc-500 space-y-1">
+          <div className="text-center py-6 text-xs text-zinc-500 space-y-1 border-t border-zinc-800/70">
             <Plus className="w-5 h-5 mx-auto text-zinc-600" />
             <p>Click an object in the viewport or list to inspect its material and transform.</p>
           </div>
         ) : (
           <>
             {/* Object Header */}
-            <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+            <div className="flex items-center justify-between border-y border-zinc-800 py-2">
               <input
                 type="text"
                 aria-label="Object Name"
@@ -588,19 +641,6 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
                 {selected.meshType}
               </span>
             </div>
-
-            {/* 1. Material Preset Library */}
-            <CollapsibleSection
-              title="Material Presets"
-              icon={<Palette className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
-              defaultOpen={true}
-            >
-              <MaterialPresetLibrary
-                selectedObject={selected}
-                onApplyPreset={onApplyMaterialPreset}
-                showHeader={false}
-              />
-            </CollapsibleSection>
 
             {/* 2. Transform & Geometry */}
             <CollapsibleSection
@@ -937,13 +977,30 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
 
               <FeatureSwitchCard
                 title="Metallic Flakes"
-                subtitle="Sparkling car-paint & mineral flecks"
+                subtitle="Color, regularity & procedural normal map"
                 enabled={featFlakes}
                 onToggle={(enabled) => toggleFeature(selected, 'flakes', enabled)}
               >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-zinc-400">Flake Color</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-zinc-400">
+                      {selected.flakeColor ?? '#e2e8f0'}
+                    </span>
+                    <input
+                      type="color"
+                      aria-label="Flake Color"
+                      value={selected.flakeColor ?? '#e2e8f0'}
+                      onChange={(e) =>
+                        onUpdateMaterial(selected.id, { flakeColor: e.target.value })
+                      }
+                      className="w-7 h-5 rounded cursor-pointer bg-transparent border border-zinc-700"
+                    />
+                  </div>
+                </div>
                 <TooltipSlider
                   label="Flake Density"
-                  tooltip="Controls the probability and glint strength of embedded metallic micro-flakes."
+                  tooltip="Controls the coverage and sparkle glint strength of embedded metallic flakes."
                   value={selected.flakeAmount}
                   min={0}
                   max={1}
@@ -951,14 +1008,102 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
                   onChange={(flakeAmount) => onUpdateMaterial(selected.id, { flakeAmount })}
                 />
                 <TooltipSlider
-                  label="Flake Cell Scale"
-                  tooltip="Spatial frequency of flake cells: higher values produce finer, denser glitter."
+                  label="Flake Fineness"
+                  tooltip="Spatial grain fineness of metallic flakes: higher values produce finer, denser shimmer."
                   value={selected.flakeScale}
                   min={10}
-                  max={200}
+                  max={600}
                   step={5}
                   onChange={(flakeScale) => onUpdateMaterial(selected.id, { flakeScale })}
                 />
+                <TooltipSlider
+                  label="Flake Irregularity"
+                  tooltip="0 = uniform regular grid of circular flakes; 1 = irregular warped Voronoi shards and fine dust."
+                  value={selected.flakeIrregularity ?? 0.85}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  onChange={(flakeIrregularity) =>
+                    onUpdateMaterial(selected.id, { flakeIrregularity })
+                  }
+                />
+                <TooltipSlider
+                  label="Flake Normal Strength"
+                  tooltip="Adjusts the relief strength of the generated flake normal map in shading and Normals buffer view (4)."
+                  value={selected.flakeNormalStrength ?? 1.0}
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  onChange={(flakeNormalStrength) =>
+                    onUpdateMaterial(selected.id, { flakeNormalStrength })
+                  }
+                />
+                <div className="pt-1 border-t border-zinc-800/70 space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={generatingFlakeNormal}
+                    onClick={async () => {
+                      setGeneratingFlakeNormal(true);
+                      try {
+                        const result = await onGenerateFlakeNormalMap(selected.id);
+                        if (result) {
+                          setFlakeNormalMapPreview({ objectId: selected.id, ...result });
+                        }
+                      } finally {
+                        setGeneratingFlakeNormal(false);
+                      }
+                    }}
+                    className="w-full py-1.5 px-2 rounded bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700/80 text-[11px] font-medium text-zinc-200 flex items-center justify-center gap-1.5 transition"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    {generatingFlakeNormal ? 'Generating Normal Map...' : 'Generate Normal Map'}
+                  </button>
+                  {flakeNormalMapPreview && flakeNormalMapPreview.objectId === selected.id && (
+                    <div className="flex items-center gap-2 p-1.5 rounded bg-zinc-950/80 border border-zinc-800">
+                      <img
+                        src={flakeNormalMapPreview.previewUrl}
+                        alt="Generated Flake Normal Map"
+                        className="w-10 h-10 rounded border border-zinc-700 object-cover shrink-0"
+                      />
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="text-[10px] text-zinc-300 truncate">
+                          Seamless 1024×1024 Normal Map
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const bytes = new Uint8Array(flakeNormalMapPreview.pngBytes);
+                              const blob = new Blob([bytes.buffer], { type: 'image/png' });
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = flakeNormalMapPreview.filename;
+                              a.click();
+                              URL.revokeObjectURL(url);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-200 inline-flex items-center gap-1"
+                          >
+                            <Download className="w-2.5 h-2.5" />
+                            PNG
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateMaterial(selected.id, {
+                                enableSurfaceMaps: true,
+                                normalMapId: flakeNormalMapPreview.layerId,
+                              })
+                            }
+                            className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[10px] text-amber-300"
+                          >
+                            Apply to Normal Slot
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </FeatureSwitchCard>
 
               <FeatureSwitchCard

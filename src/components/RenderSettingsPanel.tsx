@@ -31,17 +31,26 @@ import {
   ViewType,
 } from '../engine/types';
 import { CollapsibleSection, TooltipSlider } from './InspectorPrimitives';
-import { MaterialPresetLibrary } from './MaterialPresetLibrary';
+import { MaterialPresetLibrary, RtmatFeedback } from './MaterialPresetLibrary';
+import { CustomMaterialPreset } from '../engine/customPresetStore';
 
 interface RenderSettingsPanelProps {
   settings: RenderSettings;
   stats: RenderStats;
   isPaused: boolean;
   selectedObject: SceneObject | null;
+  customPresets: CustomMaterialPreset[];
   maxTextureSize?: number;
   hdriLoading?: boolean;
   hdriError?: string | null;
   onApplyMaterialPreset: (objectId: string, patch: Partial<SceneObject>) => void;
+  onApplyCustomPreset: (objectId: string, preset: CustomMaterialPreset) => void;
+  onExportRtmat: (objectId: string) => void;
+  onImportRtmat: (file: File) => Promise<boolean>;
+  onDeleteCustomPreset: (presetId: string) => void;
+  rtmatBusy?: boolean;
+  rtmatFeedback?: RtmatFeedback | null;
+  onDismissRtmatFeedback?: () => void;
   onTogglePause: () => void;
   onResetAccumulator: () => void;
   onResetCamera: () => void;
@@ -63,10 +72,18 @@ export const RenderSettingsPanel: React.FC<RenderSettingsPanelProps> = ({
   stats,
   isPaused,
   selectedObject,
+  customPresets,
   maxTextureSize = MAX_RENDER_DIM,
   hdriLoading = false,
   hdriError = null,
   onApplyMaterialPreset,
+  onApplyCustomPreset,
+  onExportRtmat,
+  onImportRtmat,
+  onDeleteCustomPreset,
+  rtmatBusy,
+  rtmatFeedback,
+  onDismissRtmatFeedback,
   onTogglePause,
   onResetAccumulator,
   onResetCamera,
@@ -163,7 +180,15 @@ export const RenderSettingsPanel: React.FC<RenderSettingsPanelProps> = ({
       <div className="pb-3 border-b border-zinc-800/80">
         <MaterialPresetLibrary
           selectedObject={selectedObject}
+          customPresets={customPresets}
           onApplyPreset={onApplyMaterialPreset}
+          onApplyCustomPreset={onApplyCustomPreset}
+          onExportRtmat={onExportRtmat}
+          onImportRtmat={onImportRtmat}
+          onDeleteCustomPreset={onDeleteCustomPreset}
+          rtmatBusy={rtmatBusy}
+          rtmatFeedback={rtmatFeedback}
+          onDismissFeedback={onDismissRtmatFeedback}
         />
       </div>
 

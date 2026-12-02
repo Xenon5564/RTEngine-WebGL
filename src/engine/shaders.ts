@@ -162,6 +162,9 @@ struct RTMaterial {
   float retroreflection;
   float flakeAmount;
   float flakeScale;
+  vec3 flakeColor;
+  float flakeIrregularity;
+  float flakeNormalStrength;
   int procType;
   float procScale;
   float procBump;
@@ -209,7 +212,7 @@ vec4 fetchPrim(int idx) {
   return texelFetch(u_primitivesTex, idxToCoord(idx), 0);
 }
 RTMaterial fetchMaterial(int matID) {
-  int base = matID * 14;
+  int base = matID * 16;
   vec4 t0 = texelFetch(u_materialsTex, idxToCoord(base + 0), 0);
   vec4 t1 = texelFetch(u_materialsTex, idxToCoord(base + 1), 0);
   vec4 t2 = texelFetch(u_materialsTex, idxToCoord(base + 2), 0);
@@ -247,6 +250,9 @@ RTMaterial fetchMaterial(int matID) {
   m.retroreflection = 0.0;
   m.flakeAmount = 0.0;
   m.flakeScale = 40.0;
+  m.flakeColor = vec3(0.8);
+  m.flakeIrregularity = 0.85;
+  m.flakeNormalStrength = 1.0;
   m.roughnessMapID = -1;
   m.procType = 0;
   m.procScale = 2.5;
@@ -299,15 +305,22 @@ RTMaterial fetchMaterial(int matID) {
     m.procRoughMod = t9.w;
     m.procColor2 = t10.rgb;
     m.metallicMapID = int(round(t10.w));
-    if (m.procType > 0) {
-      vec4 t11 = texelFetch(u_materialsTex, idxToCoord(base + 11), 0);
-      vec4 t12 = texelFetch(u_materialsTex, idxToCoord(base + 12), 0);
-      vec4 t13 = texelFetch(u_materialsTex, idxToCoord(base + 13), 0);
-      m.invRot0 = t11.xyz;
-      m.invRot1 = t12.xyz;
-      m.invRot2 = t13.xyz;
-      m.objPos = vec3(t11.w, t12.w, t13.w);
-    }
+  }
+  if (m.procType > 0 || m.flakeAmount > 0.001) {
+    vec4 t11 = texelFetch(u_materialsTex, idxToCoord(base + 11), 0);
+    vec4 t12 = texelFetch(u_materialsTex, idxToCoord(base + 12), 0);
+    vec4 t13 = texelFetch(u_materialsTex, idxToCoord(base + 13), 0);
+    m.invRot0 = t11.xyz;
+    m.invRot1 = t12.xyz;
+    m.invRot2 = t13.xyz;
+    m.objPos = vec3(t11.w, t12.w, t13.w);
+  }
+  if (m.flakeAmount > 0.001) {
+    vec4 t14 = texelFetch(u_materialsTex, idxToCoord(base + 14), 0);
+    vec4 t15 = texelFetch(u_materialsTex, idxToCoord(base + 15), 0);
+    m.flakeColor = t14.rgb;
+    m.flakeIrregularity = clamp(t14.w, 0.0, 1.0);
+    m.flakeNormalStrength = clamp(t15.x, 0.0, 2.0);
   }
   return m;
 }
@@ -513,6 +526,194 @@ vec3 Hash33(vec3 p) {
   p = fract(p * vec3(0.1031, 0.1030, 0.0973));
   p += dot(p, p.yxz + 33.33);
   return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+// Single octave of regular-to-irregular 3D Voronoi micro-flakes with procedural normal map relief
+void EvalFlakeOctave(
+  vec3 pos,
+  float density,
+  float irregularity,
+  float normalStrength,
+  float maxTilt,
+  vec3 T,
+  vec3 B,
+  vec3 facingN,
+  out float outCov,
+  out vec3 outNormal,
+  out float outRough,
+  out float outTint
+) {
+  outCov = 0.0;
+  outNormal = facingN;
+  outRough = 0.08;
+  outTint = 0.5;
+
+  float irreg = clamp(irregularity, 0.0, 1.0);
+  float nStr = clamp(normalStrength, 0.0, 2.0);
+
+  // Domain warp scales with irregularity (0 = clean regular lattice, 1 = organic broken grid)
+  vec3 wp = pos + irreg * (
+    0.24 * sin(pos.yzx * 1.73 + vec3(0.5, 1.9, 3.1))
+    + 0.13 * cos(pos.zxy * 3.17 + vec3(2.2, 0.7, 4.4))
+  );
+
+  vec3 baseCell = floor(wp);
+  vec3 fracP = wp - baseCell;
+
+  float d1Sq = 100.0;
+  float d2Sq = 100.0;
+  vec3 bestCell = baseCell;
+  vec3 bestDelta = vec3(0.0);
+
+  for (int z = -1; z <= 1; z++) {
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        vec3 offset = vec3(float(x), float(y), float(z));
+        vec3 cellId = baseCell + offset;
+        vec3 jitter = Hash33(cellId);
+        // 0 = centered regular grid points, 1 = scattered Voronoi centers
+        vec3 featurePos = offset + mix(vec3(0.5), mix(vec3(0.12), vec3(0.88), jitter), irreg);
+        vec3 delta = fracP - featurePos;
+        float distSq = dot(delta, delta);
+        if (distSq < d1Sq) {
+          d2Sq = d1Sq;
+          d1Sq = distSq;
+          bestCell = cellId;
+          bestDelta = delta;
+        } else if (distSq < d2Sq) {
+          d2Sq = distSq;
+        }
+      }
+    }
+  }
+
+  vec3 h1 = Hash33(bestCell + vec3(7.13, 19.47, 3.89));
+  vec3 h2 = Hash33(bestCell + vec3(43.21, 11.73, 29.57));
+
+  // Regular mode (0) keeps deterministic cell occupancy; irregular mode (1) adds stochastic sparsity
+  float presenceProb = mix(1.0, clamp(density * 0.96, 0.0, 0.96), smoothstep(0.0, 0.35, irreg));
+  if (h1.x > presenceProb) {
+    return;
+  }
+
+  float d1 = sqrt(max(1e-8, d1Sq));
+  float d2 = sqrt(max(d1Sq, d2Sq));
+  float edgeGap = d2 - d1;
+
+  // Regular mode (0) yields circular dots; irregular mode (1) elongates & chips Voronoi shards
+  vec3 shardAxis = normalize(h2 * 2.0 - 1.0 + vec3(1e-4, 0.0, 0.0));
+  vec3 dir = bestDelta / max(1e-4, d1);
+  float elong = mix(1.0, 0.74 + 0.52 * abs(dot(dir, shardAxis)), irreg);
+  float chipWarp = irreg * 0.065 * sin(dot(bestDelta, shardAxis) * 21.0 + h1.y * 6.28318);
+  float shapedDist = d1 * elong + chipWarp;
+
+  float regularRadius = mix(0.14, 0.42, density);
+  float irregularRadius = mix(0.19, 0.48, h1.y * h1.y * 0.55 + h1.y * 0.45) * mix(0.75, 1.12, density);
+  float targetRadius = mix(regularRadius, irregularRadius, irreg);
+  float radialMask = 1.0 - smoothstep(targetRadius * 0.72, targetRadius, shapedDist);
+  float borderMask = mix(1.0, smoothstep(0.025, 0.11, edgeGap), irreg);
+  float cov = radialMask * borderMask;
+
+  if (cov <= 0.005) {
+    return;
+  }
+
+  // Procedural flake normal map: beveled rim gradient + tilted platelet facet normal
+  float edgeNorm = smoothstep(targetRadius * 0.48, targetRadius, shapedDist);
+  vec2 rimTangent = vec2(dot(dir, T), dot(dir, B));
+  float tiltMag = pow(h1.z, 1.55) * maxTilt * mix(0.10, 1.0, irreg);
+  float azim = h2.x * 2.0 * PI;
+  vec2 facetTilt = vec2(cos(azim), sin(azim)) * tiltMag;
+  vec2 slope2D = (facetTilt + rimTangent * (0.36 * edgeNorm)) * nStr;
+  float slopeLen = length(slope2D);
+  if (slopeLen > 1.35) {
+    slope2D *= (1.35 / slopeLen);
+  }
+  vec3 tiltedN = normalize(facingN + T * slope2D.x + B * slope2D.y);
+
+  outCov = cov;
+  outNormal = normalize(mix(facingN, tiltedN, cov));
+  outRough = mix(0.032, 0.135, mix(0.25, h2.y, irreg));
+  outTint = mix(0.5, h2.z, irreg);
+}
+
+// Two-octave metallic micro-flake evaluation (primary platelets + fine sparkle dust)
+void EvalMetallicFlakes(
+  vec3 localPos,
+  float flakeAmount,
+  float flakeScale,
+  float flakeIrregularity,
+  float flakeNormalStrength,
+  vec3 facingN,
+  vec3 facingGeomN,
+  out float outCov,
+  out vec3 outNormal,
+  out float outRough,
+  out float outTint
+) {
+  vec3 helper = abs(facingN.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 T = normalize(cross(helper, facingN));
+  vec3 B = cross(facingN, T);
+
+  float irreg = clamp(flakeIrregularity, 0.0, 1.0);
+  float baseFreq = max(10.0, flakeScale) * 2.75;
+  float fineFreq = baseFreq * 2.35;
+
+  float cov1, rough1, tint1;
+  vec3 n1;
+  EvalFlakeOctave(
+    localPos * baseFreq,
+    flakeAmount,
+    irreg,
+    flakeNormalStrength,
+    0.29,
+    T,
+    B,
+    facingN,
+    cov1,
+    n1,
+    rough1,
+    tint1
+  );
+
+  float cov2, rough2, tint2;
+  vec3 n2;
+  EvalFlakeOctave(
+    localPos * fineFreq + vec3(13.7, -9.4, 6.2),
+    clamp(flakeAmount * 0.92, 0.0, 1.0),
+    irreg,
+    flakeNormalStrength,
+    0.21,
+    T,
+    B,
+    facingN,
+    cov2,
+    n2,
+    rough2,
+    tint2
+  );
+
+  // Fine dust layer fades in smoothly as irregularity moves above 0 (regular)
+  float fineWeight = cov2 * (1.0 - cov1 * 0.72) * smoothstep(0.0, 0.35, irreg);
+  outCov = clamp(cov1 + fineWeight * 0.85, 0.0, 1.0);
+
+  if (outCov <= 0.001) {
+    outNormal = facingN;
+    outRough = 0.08;
+    outTint = 0.5;
+    return;
+  }
+
+  float w1 = cov1;
+  float w2 = fineWeight;
+  float wSum = max(1e-5, w1 + w2);
+  vec3 blendedN = normalize(n1 * w1 + n2 * w2);
+  if (dot(blendedN, facingGeomN) < 0.06) {
+    blendedN = normalize(mix(blendedN, facingGeomN, 0.55));
+  }
+  outNormal = blendedN;
+  outRough = (rough1 * w1 + rough2 * w2) / wSum;
+  outTint = (tint1 * w1 + tint2 * w2) / wSum;
 }
 
 float PhaseHG(float cosTheta, float g) {
@@ -2073,10 +2274,14 @@ vec3 TraceRay(
       metallic = clamp(metallic > 0.01 ? metallic * mTex : mTex, 0.0, 1.0);
     }
 
+    vec3 localP = hit.position;
+    if (mat.procType > 0 || mat.flakeAmount > 0.001) {
+      vec3 dPos = hit.position - mat.objPos;
+      localP = vec3(dot(mat.invRot0, dPos), dot(mat.invRot1, dPos), dot(mat.invRot2, dPos));
+    }
+
     // 3D Object-Space Procedural Textures (seam-free across primitives & meshes)
     if (mat.procType > 0) {
-      vec3 dPos = hit.position - mat.objPos;
-      vec3 localP = vec3(dot(mat.invRot0, dPos), dot(mat.invRot1, dPos), dot(mat.invRot2, dPos));
       float pat, h0;
       EvalProceduralPattern(mat.procType, localP, mat.procScale, pat, h0);
       albedo = mix(albedo, mat.procColor2, pat);
@@ -2108,24 +2313,37 @@ vec3 TraceRay(
       Baniso = normalize(cross(facingN, Taniso));
     }
 
-    // Metallic Flake Lacquer micro-facet perturbation
+    // Procedural object-space Metallic Micro-Flake normal map & tint perturbation
     vec3 flakeN = facingN;
     if (mat.flakeAmount > 0.001) {
-      vec3 flakeCell = floor(hit.position * max(5.0, mat.flakeScale) + 0.001);
-      vec3 flakeRnd = Hash33(flakeCell);
-      if (flakeRnd.x < mat.flakeAmount) {
-        vec3 randTilt = normalize(flakeRnd * 2.0 - 1.0);
-        flakeN = normalize(mix(facingN, normalize(facingN + randTilt * 0.42), 0.72));
-        if (dot(flakeN, facingGeometricN) < 0.05) flakeN = facingN;
-        metallic = mix(metallic, 1.0, 0.75);
-        roughness = min(roughness, 0.09);
+      float flakeCov, flakeRough, flakeTint;
+      vec3 perturbedFlakeN;
+      EvalMetallicFlakes(
+        localP,
+        mat.flakeAmount,
+        mat.flakeScale,
+        mat.flakeIrregularity,
+        mat.flakeNormalStrength,
+        facingN,
+        facingGeometricN,
+        flakeCov,
+        perturbedFlakeN,
+        flakeRough,
+        flakeTint
+      );
+      if (flakeCov > 0.001) {
+        flakeN = perturbedFlakeN;
+        metallic = mix(metallic, 1.0, 0.85 * flakeCov);
+        roughness = mix(roughness, min(roughness, flakeRough), flakeCov);
+        vec3 flakeCol = clamp(mat.flakeColor * mix(0.84, 1.18, flakeTint), vec3(0.0), vec3(1.0));
+        albedo = mix(albedo, flakeCol, 0.85 * flakeCov);
       }
     }
 
     float NdotV = clamp(dot(facingN, V), 0.0, 1.0);
 
     if (i == 0) {
-      firstHitNormal = facingN;
+      firstHitNormal = flakeN;
       firstHitAlbedo = albedo;
       firstHitDepth = hitDist;
     }

@@ -22,6 +22,17 @@ import {
   estimateEffectiveRaysPerSecond,
   smoothPassTimings,
 } from '../src/engine/profilerUtils';
+import {
+  encodeRtmatBinary,
+  extractMaterialPatchFromObject,
+  parseRtmatBinary,
+  RTMAT_HEADER_SIZE,
+  RTMAT_MAGIC,
+  sanitizeMaterialPatch,
+  sanitizeRtmatFilename,
+} from '../src/engine/rtmatFormat';
+import { computeTextureHash, TEXTURE_ARRAY_SIZE } from '../src/engine/textureRegistry';
+import { generateFlakeNormalMapRgba } from '../src/engine/flakeNormalGenerator';
 
 test('material feature boolean switches disable shading values without losing slider memory', () => {
   const obj = makeSceneObject({
@@ -214,7 +225,7 @@ test('all 9 scene presets build valid SAH BVHs without errors', () => {
     const meshless = preset.objects.filter((o) => o.meshType !== 'custom');
     const bvh = buildSceneBVH(meshless);
     assert.ok(bvh.nodeCount >= 1, `Preset ${preset.id} failed BVH build`);
-    assert.equal(bvh.materials.length, Math.max(1, meshless.filter((o) => o.visible).length) * 56);
+    assert.equal(bvh.materials.length, Math.max(1, meshless.filter((o) => o.visible).length) * 64);
     for (let i = 0; i < bvh.nodes.length; i++) {
       assert.ok(Number.isFinite(bvh.nodes[i]), `Preset ${preset.id} has non-finite BVH node float at ${i}`);
     }
@@ -306,7 +317,7 @@ test('buildSceneBVH handles an empty scene cleanly with safe GPU buffers and ray
   assert.equal(bvh.lightCount, 0);
   assert.equal(bvh.rawNodes.length, 1);
   assert.equal(bvh.rawNodes[0].count, 0);
-  assert.ok(bvh.materials.length >= 56);
+  assert.ok(bvh.materials.length >= 64);
   const hit = castRayCPU(bvh, [0, 1.8, -5], [0, 0, 1]);
   assert.equal(hit.objectId, null);
   assert.equal(hit.distance, 1e20);
@@ -322,4 +333,187 @@ test('packMaterialBuffer preserves independent X and Y UV tiling coordinates', (
   const packed = packMaterialBuffer([obj]);
   assert.ok(Math.abs(packed[12] - 3.4) < 1e-5);
   assert.ok(Math.abs(packed[13] - 0.7) < 1e-5);
+});
+
+test('TEXTURE_ARRAY_SIZE is upgraded to 1024x1024 for lossless .RTMAT engine textures', () => {
+  assert.equal(TEXTURE_ARRAY_SIZE, 1024);
+});
+
+test('.RTMAT binary container round-trips material properties and embedded PNG chunks without ZIP', () => {
+  const fakePng = (tagByte: number) =>
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, tagByte, 0x01, 0x02, 0x03]);
+
+  const sourceObj = makeSceneObject({
+    id: 'obj-gold',
+    name: 'Brushed Gold Plate',
+    meshType: 'box',
+    position: [12, 3, -5],
+    rotation: [45, 90, 15],
+    scale: [3, 2, 1],
+    albedo: '#f4c24e',
+    roughness: 0.24,
+    metallic: 0.98,
+    clearcoat: 0.35,
+    coatRoughness: 0.08,
+    anisotropy: 0.82,
+    anisotropyRotation: 0.25,
+    IOR: 1.62,
+    tiling: [2.5, 4.0],
+    albedoMapId: 3,
+    normalMapId: 2,
+    roughnessMapId: 1,
+    metallicMapId: -1,
+    enableSurfaceMaps: true,
+    proceduralTexType: 'noise',
+    proceduralScale: 6.5,
+    proceduralBump: 0.4,
+  });
+
+  const cleanMaterial = extractMaterialPatchFromObject(sourceObj);
+  assert.equal((cleanMaterial as Record<string, unknown>).position, undefined);
+  assert.equal((cleanMaterial as Record<string, unknown>).meshType, undefined);
+  assert.equal(cleanMaterial.albedoMapId, -1);
+
+  const binary = encodeRtmatBinary({
+    name: sourceObj.name,
+    material: cleanMaterial,
+    textures: {
+      albedo: { name: 'Gold Albedo', pngBytes: fakePng(10) },
+      normal: { name: 'Gold Normal', pngBytes: fakePng(20) },
+      roughness: { name: 'Gold Roughness', pngBytes: fakePng(30) },
+    },
+  });
+
+  // Starts with custom RTMAT magic header, not ZIP ('PK')
+  assert.deepEqual(binary.slice(0, RTMAT_MAGIC.byteLength), RTMAT_MAGIC);
+  assert.ok(binary.byteLength > RTMAT_HEADER_SIZE);
+
+  const decoded = parseRtmatBinary(binary);
+  assert.equal(decoded.name, 'Brushed Gold Plate');
+  assert.equal(decoded.textureSize, 1024);
+  assert.equal(decoded.materialPatch.albedo, '#f4c24e');
+  assert.equal(decoded.materialPatch.roughness, 0.24);
+  assert.equal(decoded.materialPatch.metallic, 0.98);
+  assert.equal(decoded.materialPatch.anisotropy, 0.82);
+  assert.deepEqual(decoded.materialPatch.tiling, [2.5, 4.0]);
+  assert.equal(decoded.materialPatch.proceduralTexType, 'noise');
+  assert.equal(decoded.materialPatch.enableSurfaceMaps, true);
+
+  assert.deepEqual(decoded.textures.albedo?.pngBytes, fakePng(10));
+  assert.deepEqual(decoded.textures.normal?.pngBytes, fakePng(20));
+  assert.deepEqual(decoded.textures.roughness?.pngBytes, fakePng(30));
+  assert.equal(decoded.textures.metallic, undefined);
+  assert.equal(decoded.textures.albedo?.name, 'Gold Albedo');
+  assert.equal(
+    computeTextureHash(decoded.textures.albedo!.pngBytes),
+    computeTextureHash(fakePng(10))
+  );
+});
+
+test('.RTMAT parser rejects corrupted checksums, invalid headers, non-PNG chunks, and sanitizes bounds', () => {
+  const valid = encodeRtmatBinary({
+    name: 'Emerald Wax',
+    material: { albedo: '#22aa66', roughness: 0.3, subsurface: 0.7 },
+  });
+
+  // Bit-flip inside META payload should fail CRC32 check
+  const tampered = new Uint8Array(valid);
+  tampered[RTMAT_HEADER_SIZE + 12] ^= 0xff;
+  assert.throws(() => parseRtmatBinary(tampered), /checksum/i);
+
+  // Wrong magic bytes
+  assert.throws(() => parseRtmatBinary(new Uint8Array(32)), /signature/i);
+
+  // Non-PNG texture bytes rejected on encode and parse
+  assert.throws(
+    () =>
+      encodeRtmatBinary({
+        name: 'Bad Tex',
+        material: { albedo: '#ffffff' },
+        textures: { albedo: { name: 'Bad', pngBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]) } },
+      }),
+    /valid PNG/i
+  );
+
+  // Sanitization clamps extreme/malformed fields safely
+  const sanitized = sanitizeMaterialPatch({
+    albedo: 'not-a-hex' as string,
+    roughness: 99,
+    IOR: 0.2,
+    tiling: [-5, 500],
+    proceduralTexType: 'unknown' as never,
+  });
+  assert.equal(sanitized.albedo, '#e5e5e5');
+  assert.equal(sanitized.roughness, 1);
+  assert.equal(sanitized.IOR, 1);
+  assert.deepEqual(sanitized.tiling, [0.1, 12]);
+  assert.equal(sanitized.proceduralTexType, 'none');
+
+  assert.equal(sanitizeRtmatFilename('  Brushed Gold #1! '), 'brushed_gold_1');
+
+  const fineFlake = makeSceneObject({
+    id: 'fine-flake',
+    name: 'Fine Flake',
+    meshType: 'sphere',
+    flakeAmount: 0.75,
+    flakeScale: 500,
+    flakeColor: '#ff8822',
+    flakeIrregularity: 0.35,
+    flakeNormalStrength: 1.6,
+  });
+  const packedFine = packMaterialBuffer([fineFlake]);
+  assert.equal(packedFine[33], 0.75);
+  assert.equal(packedFine[34], 500);
+  assert.ok(packedFine[56] > packedFine[58]); // linear red > linear blue for #ff8822
+  assert.ok(Math.abs(packedFine[59] - 0.35) < 1e-5);
+  assert.ok(Math.abs(packedFine[60] - 1.6) < 1e-5);
+
+  const sanitizedFlake = sanitizeMaterialPatch({
+    flakeAmount: 0.75,
+    flakeScale: 500,
+    flakeColor: '#ff8822',
+    flakeIrregularity: -0.5,
+    flakeNormalStrength: 3.5,
+  });
+  assert.equal(sanitizedFlake.flakeScale, 500);
+  assert.equal(sanitizedFlake.flakeColor, '#ff8822');
+  assert.equal(sanitizedFlake.flakeIrregularity, 0);
+  assert.equal(sanitizedFlake.flakeNormalStrength, 2);
+});
+
+test('generateFlakeNormalMapRgba produces flat normals at strength 0 and valid seamless perturbed normals when active', () => {
+  const flat = generateFlakeNormalMapRgba(
+    { flakeAmount: 0.8, flakeScale: 120, flakeIrregularity: 0.85, flakeNormalStrength: 0 },
+    64
+  );
+  assert.equal(flat.length, 64 * 64 * 4);
+  for (let i = 0; i < 64 * 64; i++) {
+    assert.equal(flat[i * 4 + 0], 128);
+    assert.equal(flat[i * 4 + 1], 128);
+    assert.equal(flat[i * 4 + 2], 255);
+    assert.equal(flat[i * 4 + 3], 255);
+  }
+
+  const regularMap = generateFlakeNormalMapRgba(
+    { flakeAmount: 0.7, flakeScale: 80, flakeIrregularity: 0, flakeNormalStrength: 1.2 },
+    64
+  );
+  const irregularMap = generateFlakeNormalMapRgba(
+    { flakeAmount: 0.7, flakeScale: 80, flakeIrregularity: 1, flakeNormalStrength: 1.2 },
+    64
+  );
+
+  let regularPerturbed = 0;
+  let irregularPerturbed = 0;
+  let diffPixels = 0;
+  for (let i = 0; i < 64 * 64; i++) {
+    const p = i * 4;
+    if (regularMap[p] !== 128 || regularMap[p + 1] !== 128) regularPerturbed++;
+    if (irregularMap[p] !== 128 || irregularMap[p + 1] !== 128) irregularPerturbed++;
+    if (regularMap[p] !== irregularMap[p] || regularMap[p + 1] !== irregularMap[p + 1]) diffPixels++;
+    assert.ok(irregularMap[p + 2] >= 128); // +Z tangent normal hemisphere
+  }
+  assert.ok(regularPerturbed > 100);
+  assert.ok(irregularPerturbed > 100);
+  assert.ok(diffPixels > 200);
 });

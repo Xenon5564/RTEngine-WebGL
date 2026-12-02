@@ -77,19 +77,20 @@ const PROCEDURAL_TEX_MAP: Record<string, number> = {
   noise: 4,
 };
 
-// 14 RGBA32F texels (56 floats) per material
+// 16 RGBA32F texels (64 floats) per material
 export function packMaterialBuffer(objects: SceneObject[]): Float32Array {
   const visibleObjects = objects.filter((o) => o.visible);
-  const matData = new Float32Array(Math.max(1, visibleObjects.length) * 56);
+  const matData = new Float32Array(Math.max(1, visibleObjects.length) * 64);
 
   visibleObjects.forEach((obj, matIdx) => {
-    const base = matIdx * 56;
+    const base = matIdx * 64;
     const eff = resolveEffectiveMaterial(obj);
     const hasEmission = eff.emissionIntensity > 0.001;
     const alb = hexToLinearRGB(hasEmission ? eff.emissionColor : obj.albedo);
     const sssRgb = hexToLinearRGB(eff.subsurfaceColor || '#ff7744');
     const sheenRgb = hexToLinearRGB(eff.sheenColor || '#ffffff');
     const procRgb2 = hexToLinearRGB(eff.proceduralColor2 || '#232730');
+    const flakeRgb = hexToLinearRGB(eff.flakeColor || '#e2e8f0');
     const radiusScale = Math.max(0.02, eff.subsurfaceRadius);
     const rot = eulerToMatrix(obj.rotation[0], obj.rotation[1], obj.rotation[2]);
 
@@ -183,6 +184,18 @@ export function packMaterialBuffer(objects: SceneObject[]): Float32Array {
     matData[base + 53] = rot[5];
     matData[base + 54] = rot[8];
     matData[base + 55] = obj.position[2];
+
+    // Texel 14: flakeColor.rgb, flakeIrregularity
+    matData[base + 56] = flakeRgb[0];
+    matData[base + 57] = flakeRgb[1];
+    matData[base + 58] = flakeRgb[2];
+    matData[base + 59] = Math.min(1, Math.max(0, eff.flakeIrregularity ?? 0.85));
+
+    // Texel 15: flakeNormalStrength, reserved...
+    matData[base + 60] = Math.min(2, Math.max(0, eff.flakeNormalStrength ?? 1.0));
+    matData[base + 61] = 0;
+    matData[base + 62] = 0;
+    matData[base + 63] = 0;
   });
 
   return matData;

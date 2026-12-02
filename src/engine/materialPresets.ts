@@ -2,6 +2,7 @@ import { deriveMaterialEnableFlags } from './materialUtils';
 import { SceneObject } from './types';
 
 export type MaterialCategory =
+  | 'Custom'
   | 'Metal'
   | 'Plastic'
   | 'Glass'
@@ -212,8 +213,11 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       metallic: 0.25,
       clearcoat: 1.0,
       coatRoughness: 0.02,
-      flakeAmount: 0.65,
-      flakeScale: 95,
+      flakeAmount: 0.72,
+      flakeScale: 130,
+      flakeColor: '#93c5fd',
+      flakeIrregularity: 0.85,
+      flakeNormalStrength: 1.0,
     }
   ),
 
@@ -438,8 +442,11 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       albedo: '#71717a',
       roughness: 0.5,
       IOR: 1.54,
-      flakeAmount: 0.26,
-      flakeScale: 135,
+      flakeAmount: 0.30,
+      flakeScale: 175,
+      flakeColor: '#e4e4e7',
+      flakeIrregularity: 0.9,
+      flakeNormalStrength: 0.85,
       proceduralTexType: 'noise',
       proceduralScale: 8.0,
       proceduralColor2: '#27272a',
