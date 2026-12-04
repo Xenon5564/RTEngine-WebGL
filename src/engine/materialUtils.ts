@@ -46,9 +46,13 @@ export interface EffectiveMaterialParams {
   focusPower: number;
   proceduralTexType: ProceduralTexType;
   proceduralScale: number;
+  proceduralSeed: number;
   proceduralColor2: string;
   proceduralBump: number;
   proceduralRoughnessMod: number;
+  proceduralDensity: number;
+  proceduralDetailSize: number;
+  proceduralIrregularity: number;
   albedoMapId: number;
   normalMapId: number;
   roughnessMapId: number;
@@ -139,9 +143,13 @@ export function resolveEffectiveMaterial(obj: SceneObject): EffectiveMaterialPar
     focusPower: hasEmission ? obj.focusPower : 0.0,
     proceduralTexType: hasProc ? (obj.proceduralTexType === 'none' ? 'checker' : obj.proceduralTexType) : 'none',
     proceduralScale: obj.proceduralScale,
+    proceduralSeed: hasProc ? (obj.proceduralSeed ?? 0) : 0.0,
     proceduralColor2: obj.proceduralColor2,
     proceduralBump: hasProc ? obj.proceduralBump : 0.0,
     proceduralRoughnessMod: hasProc ? obj.proceduralRoughnessMod : 0.0,
+    proceduralDensity: hasProc ? (obj.proceduralDensity ?? 0.55) : 0.55,
+    proceduralDetailSize: hasProc ? (obj.proceduralDetailSize ?? 0.5) : 0.5,
+    proceduralIrregularity: hasProc ? (obj.proceduralIrregularity ?? 0.6) : 0.6,
     albedoMapId: hasMaps ? obj.albedoMapId : -1,
     normalMapId: hasMaps ? obj.normalMapId : -1,
     roughnessMapId: hasMaps ? (obj.roughnessMapId ?? -1) : -1,

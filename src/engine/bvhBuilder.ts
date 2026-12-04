@@ -18,6 +18,22 @@ export const PROCEDURAL_PRIM_TYPES: Record<string, number> = {
 };
 
 const builtinCache: Record<string, MeshData> = {};
+const smoothNormalsCache = new WeakMap<MeshData, Map<number, Float32Array>>();
+
+export function getCachedSmoothNormals(mesh: MeshData, smoothAngle: number): Float32Array {
+  const quantizedAngle = Math.round((Number.isFinite(smoothAngle) ? smoothAngle : 60) * 100);
+  let byAngle = smoothNormalsCache.get(mesh);
+  if (!byAngle) {
+    byAngle = new Map<number, Float32Array>();
+    smoothNormalsCache.set(mesh, byAngle);
+  }
+  let cached = byAngle.get(quantizedAngle);
+  if (!cached) {
+    cached = computeSmoothNormals(mesh, smoothAngle);
+    byAngle.set(quantizedAngle, cached);
+  }
+  return cached;
+}
 
 export function getBuiltinMesh(type: SceneObject['meshType']): MeshData {
   if (!builtinCache[type]) {
@@ -75,6 +91,10 @@ const PROCEDURAL_TEX_MAP: Record<string, number> = {
   marble: 2,
   wood: 3,
   noise: 4,
+  scratches: 5,
+  grass: 6,
+  gravel: 7,
+  fabric: 8,
 };
 
 // 16 RGBA32F texels (64 floats) per material
@@ -191,11 +211,16 @@ export function packMaterialBuffer(objects: SceneObject[]): Float32Array {
     matData[base + 58] = flakeRgb[2];
     matData[base + 59] = Math.min(1, Math.max(0, eff.flakeIrregularity ?? 0.85));
 
-    // Texel 15: flakeNormalStrength, reserved...
+    // Texel 15: flakeNormalStrength, proceduralSeed, proceduralDensity, packed(detailSize, irregularity)
+    const procDensity = Math.min(1, Math.max(0, eff.proceduralDensity ?? 0.55));
+    const procSize = Math.min(1, Math.max(0, eff.proceduralDetailSize ?? 0.5));
+    const procIrreg = Math.min(1, Math.max(0, eff.proceduralIrregularity ?? 0.6));
+    const qSize = Math.round(procSize * 1000);
+    const qIrreg = 0.002 + procIrreg * 0.994;
     matData[base + 60] = Math.min(2, Math.max(0, eff.flakeNormalStrength ?? 1.0));
-    matData[base + 61] = 0;
-    matData[base + 62] = 0;
-    matData[base + 63] = 0;
+    matData[base + 61] = Math.min(100, Math.max(0, eff.proceduralSeed ?? 0));
+    matData[base + 62] = procDensity;
+    matData[base + 63] = qSize + qIrreg;
   });
 
   return matData;
@@ -418,7 +443,7 @@ export function buildSceneBVH(
     const vCount = mesh.vertices.length / 3;
     meshObjectRanges[obj.id] = { matID: matIdx, vStart: vOffset, vCount, mesh };
     const sourceNormals = obj.smoothNormals
-      ? computeSmoothNormals(mesh, obj.smoothAngle)
+      ? getCachedSmoothNormals(mesh, obj.smoothAngle)
       : mesh.normals;
 
     for (let i = 0; i < vCount; i++) {
@@ -991,7 +1016,7 @@ export function updateObjectTransformInBVH(
     const isy = Math.abs(sy) > 1e-6 ? 1 / sy : 1;
     const isz = Math.abs(sz) > 1e-6 ? 1 / sz : 1;
     const sourceNormals = obj.smoothNormals
-      ? computeSmoothNormals(mesh, obj.smoothAngle)
+      ? getCachedSmoothNormals(mesh, obj.smoothAngle)
       : mesh.normals;
 
     for (let i = 0; i < vCount; i++) {

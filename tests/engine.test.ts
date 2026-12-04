@@ -10,16 +10,28 @@ import { makeSceneObject, SCENE_PRESETS } from '../src/engine/scenes';
 import {
   buildSceneBVH,
   castRayCPU,
+  getCachedSmoothNormals,
   packMaterialBuffer,
   updateObjectTransformInBVH,
 } from '../src/engine/bvhBuilder';
+import { createSphereMesh } from '../src/engine/meshGenerators';
+import {
+  computeRenderDispatchPlan,
+  computeScaledDimensions,
+  computeSubRectUvBounds,
+  shouldEnableRestir,
+} from '../src/engine/stabilityUtils';
 import {
   clampCustomResolution,
   RESOLUTION_PRESET_OPTIONS,
   resolveTargetResolution,
 } from '../src/engine/resolutionUtils';
 import {
+  assembleVramStats,
+  computeAvailableVramBytes,
+  createEmptyVramStats,
   estimateEffectiveRaysPerSecond,
+  formatBytes,
   smoothPassTimings,
 } from '../src/engine/profilerUtils';
 import {
@@ -33,6 +45,18 @@ import {
 } from '../src/engine/rtmatFormat';
 import { computeTextureHash, TEXTURE_ARRAY_SIZE } from '../src/engine/textureRegistry';
 import { generateFlakeNormalMapRgba } from '../src/engine/flakeNormalGenerator';
+import { computeCameraBasis } from '../src/engine/pathTracerBackend';
+import {
+  BLOOM_BLUR_WGSL,
+  BLOOM_EXTRACT_WGSL,
+  buildTracerComputeWGSL,
+  DISPLAY_WGSL,
+  NISHITA_BAKE_WGSL,
+  RESTIR_SPATIAL_WGSL,
+  RESTIR_TEMPORAL_WGSL,
+  SVGF_ATROUS_WGSL,
+  SVGF_PREPARE_WGSL,
+} from '../src/engine/webgpuShaders';
 
 test('material feature boolean switches disable shading values without losing slider memory', () => {
   const obj = makeSceneObject({
@@ -218,10 +242,26 @@ test('material preset catalog covers all required categories and varieties', () 
   }
 });
 
-test('all 9 scene presets build valid SAH BVHs without errors', () => {
+test('all scene presets have unique IDs, valid framing, and build valid SAH BVHs without errors', () => {
   assert.ok(SCENE_PRESETS.length >= 9);
+  const presetIds = new Set<string>();
   for (const preset of SCENE_PRESETS) {
+    assert.equal(presetIds.has(preset.id), false, `Duplicate preset id ${preset.id}`);
+    presetIds.add(preset.id);
     assert.ok(preset.objects.length > 0, `Preset ${preset.id} has no objects`);
+    if (preset.settings.focusDistance !== undefined) {
+      assert.ok(
+        Number.isFinite(preset.settings.focusDistance) && preset.settings.focusDistance > 0,
+        `Preset ${preset.id} has invalid focusDistance`
+      );
+    }
+
+    const objIds = new Set<string>();
+    for (const obj of preset.objects) {
+      assert.equal(objIds.has(obj.id), false, `Preset ${preset.id} has duplicate object id ${obj.id}`);
+      objIds.add(obj.id);
+    }
+
     const meshless = preset.objects.filter((o) => o.meshType !== 'custom');
     const bvh = buildSceneBVH(meshless);
     assert.ok(bvh.nodeCount >= 1, `Preset ${preset.id} failed BVH build`);
@@ -259,8 +299,11 @@ test('packMaterialBuffer encodes conditional feature bitflags in texel 1 w', () 
     anisotropy: 0.25,
     flakeAmount: 0.2,
     proceduralTexType: 'marble',
+    proceduralSeed: 37,
   });
-  assert.equal(packMaterialBuffer([full])[7], 1 | 2 | 4 | 8 | 16 | 32 | 64);
+  const packedFull = packMaterialBuffer([full]);
+  assert.equal(packedFull[7], 1 | 2 | 4 | 8 | 16 | 32 | 64);
+  assert.equal(packedFull[61], 37);
 });
 
 test('updateObjectTransformInBVH refits primitive and mesh bounds accurately without full rebuild', () => {
@@ -366,6 +409,7 @@ test('.RTMAT binary container round-trips material properties and embedded PNG c
     enableSurfaceMaps: true,
     proceduralTexType: 'noise',
     proceduralScale: 6.5,
+    proceduralSeed: 42,
     proceduralBump: 0.4,
   });
 
@@ -397,6 +441,7 @@ test('.RTMAT binary container round-trips material properties and embedded PNG c
   assert.equal(decoded.materialPatch.anisotropy, 0.82);
   assert.deepEqual(decoded.materialPatch.tiling, [2.5, 4.0]);
   assert.equal(decoded.materialPatch.proceduralTexType, 'noise');
+  assert.equal(decoded.materialPatch.proceduralSeed, 42);
   assert.equal(decoded.materialPatch.enableSurfaceMaps, true);
 
   assert.deepEqual(decoded.textures.albedo?.pngBytes, fakePng(10));
@@ -442,12 +487,14 @@ test('.RTMAT parser rejects corrupted checksums, invalid headers, non-PNG chunks
     IOR: 0.2,
     tiling: [-5, 500],
     proceduralTexType: 'unknown' as never,
+    proceduralSeed: 999,
   });
   assert.equal(sanitized.albedo, '#e5e5e5');
   assert.equal(sanitized.roughness, 1);
   assert.equal(sanitized.IOR, 1);
   assert.deepEqual(sanitized.tiling, [0.1, 12]);
   assert.equal(sanitized.proceduralTexType, 'none');
+  assert.equal(sanitized.proceduralSeed, 100);
 
   assert.equal(sanitizeRtmatFilename('  Brushed Gold #1! '), 'brushed_gold_1');
 
@@ -517,3 +564,522 @@ test('generateFlakeNormalMapRgba produces flat normals at strength 0 and valid s
   assert.ok(irregularPerturbed > 100);
   assert.ok(diffPixels > 200);
 });
+
+test('computeCameraBasis produces an orthonormal right-handed camera basis across orientations', () => {
+  const zero = computeCameraBasis({ position: [0, 0, 0], yaw: 0, pitch: 0 });
+  assert.ok(Math.abs(zero.forward[2] - 1) < 1e-6);
+  assert.ok(Math.abs(zero.right[0] - 1) < 1e-6);
+  assert.ok(Math.abs(zero.up[1] - 1) < 1e-6);
+
+  const angles: [number, number][] = [
+    [0, 0],
+    [45, 25],
+    [-120, -40],
+    [180, 75],
+    [270, -85],
+  ];
+  const dot = (a: [number, number, number], b: [number, number, number]) =>
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const len = (a: [number, number, number]) => Math.hypot(a[0], a[1], a[2]);
+
+  for (const [yaw, pitch] of angles) {
+    const basis = computeCameraBasis({ position: [1, 2, 3], yaw, pitch });
+    assert.ok(Math.abs(len(basis.forward) - 1) < 1e-5);
+    assert.ok(Math.abs(len(basis.right) - 1) < 1e-5);
+    assert.ok(Math.abs(len(basis.up) - 1) < 1e-5);
+    assert.ok(Math.abs(dot(basis.forward, basis.right)) < 1e-5);
+    assert.ok(Math.abs(dot(basis.forward, basis.up)) < 1e-5);
+    assert.ok(Math.abs(dot(basis.right, basis.up)) < 1e-5);
+  }
+});
+
+test('WebGPU WGSL shaders stay within WebGPU resource limits and contain no GLSL leftovers', () => {
+  const tracerWGSL = buildTracerComputeWGSL(12);
+  const shaders: { name: string; code: string; isRender?: boolean }[] = [
+    { name: 'NISHITA_BAKE_WGSL', code: NISHITA_BAKE_WGSL },
+    { name: 'TRACER_COMPUTE_WGSL', code: tracerWGSL },
+    { name: 'RESTIR_TEMPORAL_WGSL', code: RESTIR_TEMPORAL_WGSL },
+    { name: 'RESTIR_SPATIAL_WGSL', code: RESTIR_SPATIAL_WGSL },
+    { name: 'SVGF_PREPARE_WGSL', code: SVGF_PREPARE_WGSL },
+    { name: 'SVGF_ATROUS_WGSL', code: SVGF_ATROUS_WGSL },
+    { name: 'BLOOM_EXTRACT_WGSL', code: BLOOM_EXTRACT_WGSL },
+    { name: 'BLOOM_BLUR_WGSL', code: BLOOM_BLUR_WGSL },
+    { name: 'DISPLAY_WGSL', code: DISPLAY_WGSL, isRender: true },
+  ];
+
+  const wgslReservedWords = new Set([
+    'NULL', 'Self', 'abstract', 'active', 'alignas', 'alignof', 'as', 'asm', 'asm_fragment',
+    'async', 'attribute', 'auto', 'await', 'become', 'binding_array', 'cast', 'catch', 'class',
+    'co_await', 'co_return', 'co_yield', 'coherent', 'column_major', 'common', 'compile',
+    'compile_fragment', 'concept', 'const_cast', 'consteval', 'constexpr', 'constinit', 'crate',
+    'debugger', 'decltype', 'delete', 'demote', 'demote_to_helper', 'do', 'dynamic_cast', 'enum',
+    'explicit', 'export', 'extends', 'extern', 'external', 'fallthrough', 'filter', 'final',
+    'finally', 'friend', 'from', 'fxgroup', 'get', 'goto', 'groupshared', 'highp', 'impl',
+    'implements', 'import', 'inline', 'instanceof', 'interface', 'layout', 'lowp', 'macro',
+    'macro_rules', 'match', 'mediump', 'meta', 'mod', 'module', 'move', 'mut', 'mutable',
+    'namespace', 'new', 'nil', 'noexcept', 'noinline', 'nointerpolation', 'noperspective', 'null',
+    'nullptr', 'of', 'operator', 'package', 'packoffset', 'partition', 'pass', 'patch',
+    'pixelfragment', 'precise', 'precision', 'premerge', 'priv', 'protected', 'pub', 'public',
+    'readonly', 'ref', 'regardless', 'register', 'reinterpret_cast', 'require', 'requires',
+    'resource', 'restrict', 'self', 'set', 'shared', 'sizeof', 'smooth', 'snorm', 'static',
+    'static_assert', 'static_cast', 'std', 'subroutine', 'super', 'target', 'template', 'this',
+    'thread_local', 'throw', 'trait', 'try', 'type', 'typedef', 'typeid', 'typename', 'typeof',
+    'union', 'unless', 'unorm', 'unsafe', 'unsized', 'use', 'using', 'varying', 'virtual',
+    'volatile', 'wgsl', 'where', 'with', 'writeonly', 'yield',
+  ]);
+
+  for (const shader of shaders) {
+    assert.ok(shader.code.length > 100, `${shader.name} unexpectedly empty`);
+    assert.equal(/\b(texelFetch|gl_FragCoord|gl_Position|sampler2D|textureSize)\b/.test(shader.code), false, `${shader.name} contains GLSL identifier`);
+    assert.equal(/\bconst\s+\w+\s*:\s*array</.test(shader.code), false, `${shader.name} declares const array (avoid dynamic indexing issues)`);
+    assert.equal(/\blet\s+\w+\s*=\s*array</.test(shader.code), false, `${shader.name} declares let array`);
+
+    const stripped = shader.code.replace(/\/\/.*$/gm, '');
+    const tokens = stripped.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? [];
+    for (const tok of tokens) {
+      assert.equal(
+        wgslReservedWords.has(tok),
+        false,
+        `${shader.name} uses WGSL reserved word "${tok}"`
+      );
+    }
+
+    if (shader.isRender) {
+      assert.match(shader.code, /@vertex\s+fn\s+vsMain/);
+      assert.match(shader.code, /@fragment\s+fn\s+fsMain/);
+    } else {
+      assert.match(shader.code, /@compute\s+@workgroup_size/);
+    }
+
+    const storageBufMatches = shader.code.match(/var<storage,\s*read(?:_write)?>/g) ?? [];
+    assert.ok(
+      storageBufMatches.length <= 8,
+      `${shader.name} exceeds 8 storage buffers (${storageBufMatches.length})`
+    );
+
+    const storageTexMatches = shader.code.match(/texture_storage_2d</g) ?? [];
+    assert.ok(
+      storageTexMatches.length <= 4,
+      `${shader.name} exceeds 4 storage textures (${storageTexMatches.length})`
+    );
+  }
+
+  assert.match(SVGF_PREPARE_WGSL, /dof:\s*vec4<f32>/);
+  assert.match(SVGF_ATROUS_WGSL, /dof:\s*vec4<f32>/);
+});
+
+test('SVGF demodulation and A-Trous filtering monotonically reduce noise on dark-coat flakes, copper, and DoF patches', () => {
+  // Mirrors the WGSL SVGF prepare + A-Trous math to verify strength monotonicity & energy stability
+  const luminance = (c: [number, number, number]) =>
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
+  const smoothstep = (e0: number, e1: number, x: number) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const atrousKernel = (d: number) => (d === 0 ? 0.375 : d === 1 ? 0.25 : 0.0625);
+
+  const runSvgfPatch = (
+    hdrGrid: [number, number, number][],
+    albedoGrid: [number, number, number][],
+    roughGrid: number[],
+    normalGrid: [number, number, number][],
+    depthGrid: number[],
+    varGrid: number[],
+    N: number,
+    strength: number,
+    aperture: number,
+    focusDist: number
+  ) => {
+    const w = 16;
+    const h = 16;
+    const idx = (x: number, y: number) => clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1);
+
+    const denomAt = (i: number): [number, number, number] => {
+      const d = depthGrid[i];
+      if (d >= 900) return [1, 1, 1];
+      const coc = aperture > 1e-4 ? (aperture * Math.abs(d - focusDist)) / Math.max(0.25, d) : 0;
+      const dofBlend = smoothstep(0.004, 0.03, coc);
+      const a = albedoGrid[i];
+      return [
+        Math.max(a[0], 0.12) * (1 - dofBlend) + dofBlend,
+        Math.max(a[1], 0.12) * (1 - dofBlend) + dofBlend,
+        Math.max(a[2], 0.12) * (1 - dofBlend) + dofBlend,
+      ];
+    };
+
+    let buf = hdrGrid.map((c, i) => {
+      const den = denomAt(i);
+      const avgDenomLum = Math.max(0.12, luminance(den));
+      const v = Math.min(varGrid[i] / N / (avgDenomLum * avgDenomLum), 16);
+      return {
+        rgb: [c[0] / den[0], c[1] / den[1], c[2] / den[2]] as [number, number, number],
+        v: Math.max(v, 1e-5),
+      };
+    });
+
+    const steps = [1, 2, 4];
+    for (let s = 0; s < steps.length; s++) {
+      const step = steps[s];
+      const isLast = s === steps.length - 1;
+      const next: typeof buf = new Array(w * h);
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          const center = buf[i];
+          const d0 = depthGrid[i];
+          const n0 = normalGrid[i];
+          const r0 = clamp(roughGrid[i], 0.02, 1);
+          const a0 = albedoGrid[i];
+          const coc = aperture > 1e-4 && d0 < 900 ? (aperture * Math.abs(d0 - focusDist)) / Math.max(0.25, d0) : 0;
+          const dofBlend = smoothstep(0.004, 0.03, coc);
+          const gVar = Math.max(1e-5, center.v);
+          const phiC = Math.max(0.04, (strength * (0.12 + 1.35 * Math.sqrt(gVar))) / Math.pow(step, 0.55));
+          const nPhiBase = 0.05 + (0.18 - 0.05) * smoothstep(0.05, 0.65, r0);
+          const nPhi = nPhiBase * (1 - dofBlend) + 0.85 * dofBlend;
+          const dPhi = (0.25 * (1 - dofBlend) + 0.9 * dofBlend) * Math.max(1, d0);
+          const aPhi = 0.22 * (1 - dofBlend) + 2.5 * dofBlend;
+
+          let sr = 0, sg = 0, sb = 0, sv = 0, sw = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const j = idx(x + dx * step, y + dy * step);
+              const tap = buf[j];
+              const cd0 = center.rgb[0] - tap.rgb[0];
+              const cd1 = center.rgb[1] - tap.rgb[1];
+              const cd2 = center.rgb[2] - tap.rgb[2];
+              const wC = Math.exp(-(cd0 * cd0 + cd1 * cd1 + cd2 * cd2) / 3 / (phiC * phiC + 1e-5));
+              const nd0 = n0[0] - normalGrid[j][0];
+              const nd1 = n0[1] - normalGrid[j][1];
+              const nd2 = n0[2] - normalGrid[j][2];
+              const wN = Math.exp(-(nd0 * nd0 + nd1 * nd1 + nd2 * nd2) / nPhi);
+              const dd = Math.abs(d0 - depthGrid[j]);
+              const wD = Math.exp(-(dd * dd) / (dPhi * dPhi + 1e-5));
+              const rd = Math.abs(r0 - clamp(roughGrid[j], 0.02, 1));
+              const wR = Math.exp(-(rd * rd) / 0.12);
+              const ad0 = a0[0] - albedoGrid[j][0];
+              const ad1 = a0[1] - albedoGrid[j][1];
+              const ad2 = a0[2] - albedoGrid[j][2];
+              const wA = Math.exp(-(ad0 * ad0 + ad1 * ad1 + ad2 * ad2) / aPhi);
+              const kW = atrousKernel(Math.abs(dx)) * atrousKernel(Math.abs(dy));
+              const wt = kW * wC * wN * wD * wR * wA;
+              sr += tap.rgb[0] * wt;
+              sg += tap.rgb[1] * wt;
+              sb += tap.rgb[2] * wt;
+              sv += tap.v * wt * wt;
+              sw += wt;
+            }
+          }
+          const invW = 1 / Math.max(sw, 1e-5);
+          const fr = sr * invW;
+          const fg = sg * invW;
+          const fb = sb * invW;
+          if (isLast) {
+            const den = denomAt(i);
+            next[i] = { rgb: [fr * den[0], fg * den[1], fb * den[2]], v: 1 };
+          } else {
+            next[i] = { rgb: [fr, fg, fb], v: sv * invW * invW };
+          }
+        }
+      }
+      buf = next;
+    }
+
+    // Measure interior pixel RMS deviation from ground-truth mean [0.6, 0.55, 0.5]
+    let sse = 0;
+    let count = 0;
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        const c = buf[y * w + x].rgb;
+        const dr = c[0] - 0.6;
+        const dg = c[1] - 0.55;
+        const db = c[2] - 0.5;
+        sse += dr * dr + dg * dg + db * db;
+        count++;
+      }
+    }
+    return Math.sqrt(sse / count);
+  };
+
+  // Deterministic pseudo-random noise for 16x16 patch
+  let s = 1337;
+  const rnd = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+
+  const hdrGrid: [number, number, number][] = [];
+  const albedoFlakeGuide: [number, number, number][] = [];
+  const roughGrid: number[] = [];
+  const normalGrid: [number, number, number][] = [];
+  const depthGrid: number[] = [];
+  const varGrid: number[] = [];
+
+  for (let i = 0; i < 256; i++) {
+    const n = (rnd() - 0.5) * 0.6;
+    hdrGrid.push([Math.max(0.05, 0.6 + n), Math.max(0.05, 0.55 + n * 0.9), Math.max(0.05, 0.5 + n * 0.8)]);
+    // Macro guide albedo for clearcoat dark-base metallic flake (no 1-SPP salt-and-pepper)
+    albedoFlakeGuide.push([0.68, 0.64, 0.56]);
+    roughGrid.push(0.2);
+    normalGrid.push([0, 0, -1]);
+    depthGrid.push(8.0);
+    varGrid.push(0.18);
+  }
+
+  const rmseRaw = runSvgfPatch(hdrGrid, albedoFlakeGuide, roughGrid, normalGrid, depthGrid, varGrid, 8, 0.0, 0.085, 4.5);
+  const rmseLow = runSvgfPatch(hdrGrid, albedoFlakeGuide, roughGrid, normalGrid, depthGrid, varGrid, 8, 0.4, 0.085, 4.5);
+  const rmseMid = runSvgfPatch(hdrGrid, albedoFlakeGuide, roughGrid, normalGrid, depthGrid, varGrid, 8, 1.0, 0.085, 4.5);
+  const rmseHigh = runSvgfPatch(hdrGrid, albedoFlakeGuide, roughGrid, normalGrid, depthGrid, varGrid, 8, 2.0, 0.085, 4.5);
+
+  assert.ok(rmseLow < rmseRaw, `Expected SVGF 0.4 (${rmseLow}) < raw (${rmseRaw})`);
+  assert.ok(rmseMid < rmseLow, `Expected SVGF 1.0 (${rmseMid}) < SVGF 0.4 (${rmseLow})`);
+  assert.ok(rmseHigh <= rmseMid + 1e-4, `Expected SVGF 2.0 (${rmseHigh}) <= SVGF 1.0 (${rmseMid})`);
+});
+
+test('scratches, grass, gravel, and fabric procedural textures pack cleanly into Texel 15 and round-trip via .RTMAT', () => {
+  const decodeSizeIrreg = (packedVal: number) => {
+    const v = Math.max(0, packedVal);
+    const qSizeInt = Math.floor(v);
+    const procSize = Math.max(0, Math.min(1, qSizeInt * 0.001));
+    const procIrreg = Math.max(0, Math.min(1, (v - qSizeInt - 0.002) / 0.994));
+    return { procSize, procIrreg };
+  };
+
+  const cases: Array<{
+    type: 'scratches' | 'grass' | 'gravel' | 'fabric';
+    expectedId: number;
+    density: number;
+    size: number;
+    irreg: number;
+  }> = [
+    { type: 'scratches', expectedId: 5, density: 0.82, size: 0.34, irreg: 0.71 },
+    { type: 'grass', expectedId: 6, density: 0.91, size: 0.65, irreg: 0.0 },
+    { type: 'gravel', expectedId: 7, density: 0.47, size: 1.0, irreg: 1.0 },
+    { type: 'fabric', expectedId: 8, density: 0.63, size: 0.12, irreg: 0.28 },
+  ];
+
+  const tracerWGSL = buildTracerComputeWGSL(12);
+
+  for (const c of cases) {
+    const obj = makeSceneObject({
+      id: `proc-${c.type}`,
+      name: `Proc ${c.type}`,
+      meshType: 'sphere',
+      proceduralTexType: c.type,
+      proceduralScale: 6.2,
+      proceduralSeed: 24,
+      proceduralDensity: c.density,
+      proceduralDetailSize: c.size,
+      proceduralIrregularity: c.irreg,
+      proceduralBump: 0.85,
+      proceduralRoughnessMod: 0.18,
+    });
+
+    const packed = packMaterialBuffer([obj]);
+    assert.equal(packed.length, 64);
+    assert.equal(packed[36], c.expectedId);
+    assert.ok(Math.abs(packed[61] - 24) < 1e-5);
+    assert.ok(Math.abs(packed[62] - c.density) < 1e-5);
+    const decodedPacked = decodeSizeIrreg(packed[63]);
+    assert.ok(Math.abs(decodedPacked.procSize - c.size) < 0.002, `${c.type} size mismatch`);
+    assert.ok(Math.abs(decodedPacked.procIrreg - c.irreg) < 0.002, `${c.type} irreg mismatch`);
+
+    const rtmatBytes = encodeRtmatBinary({
+      name: obj.name,
+      material: extractMaterialPatchFromObject(obj),
+    });
+    const decodedRtmat = parseRtmatBinary(rtmatBytes);
+    assert.equal(decodedRtmat.materialPatch.proceduralTexType, c.type);
+    assert.ok(Math.abs((decodedRtmat.materialPatch.proceduralDensity ?? 0) - c.density) < 1e-5);
+    assert.ok(Math.abs((decodedRtmat.materialPatch.proceduralDetailSize ?? 0) - c.size) < 1e-5);
+    assert.ok(Math.abs((decodedRtmat.materialPatch.proceduralIrregularity ?? 0) - c.irreg) < 1e-5);
+
+    assert.ok(
+      tracerWGSL.includes(`pType == ${c.expectedId}`),
+      `WGSL missing pType == ${c.expectedId} for ${c.type}`
+    );
+  }
+
+  // Clamp check for out-of-range micro-control inputs
+  const clamped = sanitizeMaterialPatch({
+    proceduralTexType: 'gravel',
+    proceduralDensity: 4.5,
+    proceduralDetailSize: -1.2,
+    proceduralIrregularity: 2.0,
+  });
+  assert.equal(clamped.proceduralTexType, 'gravel');
+  assert.equal(clamped.proceduralDensity, 1);
+  assert.equal(clamped.proceduralDetailSize, 0);
+  assert.equal(clamped.proceduralIrregularity, 1);
+
+  const presetNames = new Set(MATERIAL_PRESETS.map((p) => p.name));
+  for (const name of ['Scratched Steel', 'Meadow Grass', 'River Gravel', 'Woven Linen']) {
+    assert.ok(presetNames.has(name), `Missing preset ${name}`);
+  }
+});
+
+test('ReSTIR VRAM cap allows FHD and disables heavy per-pixel buffers at 2K/4K or tight binding limits', () => {
+  const limit320MB = 320 * 1024 * 1024;
+  const limit128MB = 128 * 1024 * 1024;
+
+  assert.equal(shouldEnableRestir(854, 480, limit128MB), true);
+  assert.equal(shouldEnableRestir(1920, 1080, limit320MB), true);
+  assert.equal(shouldEnableRestir(1920, 1080, limit128MB), false);
+  assert.equal(shouldEnableRestir(2560, 1440, limit320MB), false);
+  assert.equal(shouldEnableRestir(3840, 2160, limit320MB), false);
+});
+
+test('Zero-reallocation preview scaling preserves allocated targets and clamps sub-rect UVs inside active texel centers', () => {
+  const full = computeScaledDimensions(1920, 1080, 1.0, 4096);
+  const half = computeScaledDimensions(1920, 1080, 0.5, 4096);
+
+  assert.equal(full.allocWidth, 1920);
+  assert.equal(full.allocHeight, 1080);
+  assert.equal(half.allocWidth, full.allocWidth);
+  assert.equal(half.allocHeight, full.allocHeight);
+  assert.equal(half.width, 960);
+  assert.equal(half.height, 540);
+  assert.equal(half.allocBloomWidth, full.allocBloomWidth);
+  assert.equal(half.allocBloomHeight, full.allocBloomHeight);
+  assert.equal(half.bloomWidth, 480);
+  assert.equal(half.bloomHeight, 270);
+
+  const uvBounds = computeSubRectUvBounds(half.bloomWidth, half.bloomHeight, half.allocBloomWidth, half.allocBloomHeight);
+  assert.ok(Math.abs(uvBounds.scaleX - 0.5) < 1e-6);
+  assert.ok(Math.abs(uvBounds.scaleY - 0.5) < 1e-6);
+  assert.ok(uvBounds.maxU < uvBounds.scaleX);
+  assert.ok(uvBounds.maxV < uvBounds.scaleY);
+});
+
+test('Render dispatch planner prevents GPU command queue flooding and splits high-load RPP into safe chunks', () => {
+  // Heavy FHD+ frame allows max 1 in-flight submit and skips additional ticks until retired
+  const heavyFree = computeRenderDispatchPlan({
+    requestedRays: 8,
+    activePixels: 1920 * 1080,
+    isCameraMoving: false,
+    traceNewSample: true,
+    avgRayMs: 25,
+    inFlightSubmits: 0,
+  });
+  assert.equal(heavyFree.skipFrame, false);
+  assert.equal(heavyFree.maxInFlightSubmits, 1);
+  assert.ok(heavyFree.raysThisTurn <= 6 && heavyFree.raysThisTurn >= 1);
+  assert.equal(heavyFree.raysPerSubmit, 1);
+
+  const heavyBackedUp = computeRenderDispatchPlan({
+    requestedRays: 8,
+    activePixels: 1920 * 1080,
+    isCameraMoving: false,
+    traceNewSample: true,
+    avgRayMs: 25,
+    inFlightSubmits: 1,
+  });
+  assert.equal(heavyBackedUp.skipFrame, true);
+
+  // Camera motion always caps trace to 1 ray per turn
+  const moving = computeRenderDispatchPlan({
+    requestedRays: 8,
+    activePixels: 1920 * 1080,
+    isCameraMoving: true,
+    traceNewSample: true,
+    avgRayMs: 0,
+    inFlightSubmits: 0,
+  });
+  assert.equal(moving.skipFrame, false);
+  assert.equal(moving.raysThisTurn, 1);
+
+  // 4K cold start caps initial turn cleanly without timing out
+  const fourK = computeRenderDispatchPlan({
+    requestedRays: 8,
+    activePixels: 3840 * 2160,
+    isCameraMoving: false,
+    traceNewSample: true,
+    avgRayMs: 0,
+    inFlightSubmits: 0,
+  });
+  assert.equal(fourK.raysThisTurn, 1);
+  assert.equal(fourK.raysPerSubmit, 1);
+});
+
+test('Smooth normals cache avoids recomputing vertex normals across repeated mesh transforms', () => {
+  const sphereMesh = createSphereMesh(12, 18);
+  const n1 = getCachedSmoothNormals(sphereMesh, 65);
+  const n2 = getCachedSmoothNormals(sphereMesh, 65);
+  const n3 = getCachedSmoothNormals(sphereMesh, 30);
+
+  assert.equal(n1, n2);
+  assert.notEqual(n1, n3);
+
+  const customObj = makeSceneObject({
+    id: 'cached-mesh',
+    name: 'Cached Mesh',
+    meshType: 'custom',
+    customMesh: sphereMesh,
+    smoothNormals: true,
+    smoothAngle: 65,
+    position: [0, 1, 0],
+  });
+  const bvh = buildSceneBVH([customObj], new Map(), 2);
+  const refit = updateObjectTransformInBVH(bvh, [{ ...customObj, position: [1, 2, 0] }], customObj.id);
+  assert.ok(refit);
+  assert.equal(refit.kind, 'mesh');
+});
+
+test('WebGPU shaders avoid textureDimensions on active sub-rect targets and guard BVH stack bounds', () => {
+  const tracerWGSL = buildTracerComputeWGSL(12);
+  assert.equal(/textureDimensions\(prevAccum/.test(tracerWGSL), false);
+  assert.equal(/textureDimensions\(prevAccum/.test(RESTIR_SPATIAL_WGSL), false);
+  assert.match(tracerWGSL, /array<i32,\s*40>/);
+  assert.match(tracerWGSL, /stackPtr\s*<\s*39/);
+  assert.match(BLOOM_BLUR_WGSL, /uvBounds:\s*vec4<f32>/);
+  assert.match(DISPLAY_WGSL, /bloomUv:\s*vec4<f32>/);
+});
+
+test('VRAM utilities format binary units, resolve WebGPU/WebGL2 limits honestly, and sum breakdown bytes', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(-50), '0 B');
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(64 * 1024), '64 KB');
+  assert.equal(formatBytes(48.5 * 1024 * 1024), '48.5 MB');
+  assert.equal(formatBytes(256 * 1024 * 1024), '256 MB');
+  assert.equal(formatBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
+
+  const webgpuLimit = computeAvailableVramBytes({
+    backendType: 'webgpu',
+    adapterMaxBufferSize: 2 * 1024 * 1024 * 1024,
+    deviceMemoryGb: 8,
+  });
+  assert.equal(webgpuLimit.availableBytes, 2 * 1024 * 1024 * 1024);
+  assert.equal(webgpuLimit.limitLabel, 'Adapter Limit');
+
+  const webglEstimate = computeAvailableVramBytes({
+    backendType: 'webgl2',
+    deviceMemoryGb: 8,
+  });
+  assert.equal(webglEstimate.availableBytes, 4 * 1024 * 1024 * 1024);
+  assert.equal(webglEstimate.limitLabel, 'System Estimate');
+
+  const unavailable = computeAvailableVramBytes({
+    backendType: 'webgl2',
+  });
+  assert.equal(unavailable.availableBytes, 0);
+  assert.equal(unavailable.limitLabel, 'Unavailable');
+
+  const assembled = assembleVramStats(
+    {
+      renderTargetsBytes: 120 * 1024 * 1024,
+      restirBytes: 180 * 1024 * 1024,
+      sceneGeometryBytes: 4 * 1024 * 1024,
+      texturesEnvBytes: 256 * 1024 * 1024,
+    },
+    webgpuLimit
+  );
+  assert.equal(assembled.usedBytes, 560 * 1024 * 1024);
+  assert.equal(assembled.availableBytes, 2 * 1024 * 1024 * 1024);
+
+  const empty = createEmptyVramStats();
+  assert.equal(empty.usedBytes, 0);
+  assert.equal(empty.availableBytes, 0);
+});
+

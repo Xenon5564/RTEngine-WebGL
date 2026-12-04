@@ -1,4 +1,4 @@
-import { BVHBuildResult, CameraState, RenderSettings, TextureChannel } from './types';
+import { BVHBuildResult, CameraState, GraphicsBackendType, RenderSettings, TextureChannel, VramStats } from './types';
 import {
   BLOOM_BLUR_FRAGMENT_SHADER,
   BLOOM_EXTRACT_FRAGMENT_SHADER,
@@ -15,7 +15,21 @@ import {
   MAX_TEXTURE_LAYERS,
   TEXTURE_ARRAY_SIZE,
 } from './textureRegistry';
-import { smoothPassTimings } from './profilerUtils';
+import {
+  assembleVramStats,
+  computeAvailableVramBytes,
+  getBrowserDeviceMemoryGb,
+  smoothPassTimings,
+} from './profilerUtils';
+import { computeCameraBasis, PassTimings, PathTracerBackend } from './pathTracerBackend';
+import {
+  computeRenderDispatchPlan,
+  computeScaledDimensions,
+  computeSubRectUvBounds,
+  ScaledRenderDimensions,
+} from './stabilityUtils';
+
+export type { PassTimings };
 
 const TEX_WIDTH = 2048;
 
@@ -78,15 +92,9 @@ interface PendingFrameQueries {
   displayActive: boolean;
 }
 
-export interface PassTimings {
-  traceMs: number;
-  denoiseMs: number;
-  displayMs: number;
-  totalFrameMs: number;
-  isGpuTimer: boolean;
-}
-
-export class PathTracerGL {
+export class PathTracerGL implements PathTracerBackend {
+  public readonly backendType: GraphicsBackendType = 'webgl2';
+  public readonly denoiserLabel = 'A-Trous';
   private gl: WebGL2RenderingContext;
   private canvas: HTMLCanvasElement;
   private tracerProgram: WebGLProgram;
@@ -121,6 +129,10 @@ export class PathTracerGL {
   private baseWidth = 854;
   private baseHeight = 480;
   private previewScale = 1;
+  private allocWidth = 854;
+  private allocHeight = 480;
+  private allocBloomWidth = 427;
+  private allocBloomHeight = 240;
   private width = 854;
   private height = 480;
   private bloomWidth = 427;
@@ -129,6 +141,8 @@ export class PathTracerGL {
   private denoiseTargets: [DenoiseTarget, DenoiseTarget] | null = null;
   private bloomTargets: [DenoiseTarget, DenoiseTarget] | null = null;
   private readIdx = 0;
+  private fenceRing: Array<{ sync: WebGLSync; rays: number; tStart: number }> = [];
+  private avgRayMs = 0;
 
   private verticesTex: WebGLTexture;
   private normalsTex: WebGLTexture;
@@ -140,14 +154,21 @@ export class PathTracerGL {
   private nodesTex: WebGLTexture;
   private lightsTex: WebGLTexture;
 
+  private sceneTexBytes = new Map<WebGLTexture, number>();
+
   private totalLightCount = 0;
   private totalLightArea = 0;
   private totalLightFlux = 0;
 
   private surfaceMapsTex: WebGLTexture;
   private surfaceTexSize = TEXTURE_ARRAY_SIZE;
+  private surfaceMapsBytes = 0;
   private envTex: WebGLTexture;
+  private envWidth = 1;
+  private envHeight = 1;
   private envCdfTex: WebGLTexture;
+  private envCdfWidth = 1;
+  private envCdfHeight = 1;
   private nishitaSkyTex: WebGLTexture;
   private nishitaSkyFbo: WebGLFramebuffer;
   private nishitaWidth: number;
@@ -318,6 +339,12 @@ export class PathTracerGL {
     const totalLayers = MAX_TEXTURE_LAYERS * 4; // 64 layers (16 per PBR channel)
     const useMipmaps = !this.isSoftwareGl;
     const levels = useMipmaps ? Math.floor(Math.log2(size)) + 1 : 1;
+    let totalBytes = 0;
+    for (let l = 0; l < levels; l++) {
+      const dim = Math.max(1, size >> l);
+      totalBytes += dim * dim * totalLayers * 4;
+    }
+    this.surfaceMapsBytes = totalBytes;
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
     gl.texStorage3D(
       gl.TEXTURE_2D_ARRAY,
@@ -460,6 +487,8 @@ export class PathTracerGL {
       gl.HALF_FLOAT,
       decoded.halfRGBA
     );
+    this.envWidth = decoded.width;
+    this.envHeight = decoded.height;
     gl.bindTexture(gl.TEXTURE_2D, this.envCdfTex);
     gl.texImage2D(
       gl.TEXTURE_2D,
@@ -472,6 +501,8 @@ export class PathTracerGL {
       gl.FLOAT,
       decoded.cdfData
     );
+    this.envCdfWidth = decoded.cdfWidth;
+    this.envCdfHeight = decoded.cdfHeight;
     this.hasCustomHdri = true;
     this.hasPrevFrame = false;
     this.clearAccumulator();
@@ -491,6 +522,7 @@ export class PathTracerGL {
     padded.set(data);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, TEX_WIDTH, h, 0, gl.RGBA, gl.FLOAT, padded);
+    this.sceneTexBytes.set(tex, TEX_WIDTH * h * 16);
   }
 
   private uploadIntBuffer(tex: WebGLTexture, data: Int32Array) {
@@ -501,6 +533,7 @@ export class PathTracerGL {
     padded.set(data);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32I, TEX_WIDTH, h, 0, gl.RGBA_INTEGER, gl.INT, padded);
+    this.sceneTexBytes.set(tex, TEX_WIDTH * h * 16);
   }
 
   public uploadScene(bvh: BVHBuildResult) {
@@ -592,10 +625,30 @@ export class PathTracerGL {
     this.clearAccumulator();
   }
 
+  private applyActiveDimensions(dims: ScaledRenderDimensions) {
+    this.width = dims.width;
+    this.height = dims.height;
+    this.bloomWidth = dims.bloomWidth;
+    this.bloomHeight = dims.bloomHeight;
+    this.hasPrevFrame = false;
+    this.clearAccumulator();
+  }
+
   public setPreviewScale(scale: number) {
+    if (this.isDisposed) return;
     const clamped = Math.max(0.25, Math.min(1, scale));
     if (Math.abs(clamped - this.previewScale) < 1e-3) return;
-    this.resize(this.baseWidth, this.baseHeight, clamped);
+    this.previewScale = clamped;
+    if (!this.pingPong) return;
+    const dims = computeScaledDimensions(
+      this.baseWidth,
+      this.baseHeight,
+      this.previewScale,
+      this.maxTextureSize,
+      this.isSoftwareGl ? 192 : 0
+    );
+    if (dims.width === this.width && dims.height === this.height) return;
+    this.applyActiveDimensions(dims);
   }
 
   public resize(width: number, height: number, scale = this.previewScale) {
@@ -603,21 +656,31 @@ export class PathTracerGL {
     this.baseWidth = Math.max(64, Math.floor(width));
     this.baseHeight = Math.max(64, Math.floor(height));
     this.previewScale = Math.max(0.25, Math.min(1, scale));
-    let w = Math.max(64, Math.floor(this.baseWidth * this.previewScale));
-    let h = Math.max(64, Math.floor(this.baseHeight * this.previewScale));
-    if (this.isSoftwareGl) {
-      const swMax = 192;
-      const longest = Math.max(w, h);
-      if (longest > swMax) {
-        const ratio = swMax / longest;
-        w = Math.max(64, Math.round(w * ratio));
-        h = Math.max(64, Math.round(h * ratio));
-      }
-    }
-    if (this.pingPong && w === this.width && h === this.height) return;
+    const dims = computeScaledDimensions(
+      this.baseWidth,
+      this.baseHeight,
+      this.previewScale,
+      this.maxTextureSize,
+      this.isSoftwareGl ? 192 : 0
+    );
 
-    this.width = w;
-    this.height = h;
+    if (
+      this.pingPong &&
+      dims.allocWidth === this.allocWidth &&
+      dims.allocHeight === this.allocHeight
+    ) {
+      if (dims.width !== this.width || dims.height !== this.height) {
+        this.applyActiveDimensions(dims);
+      }
+      return;
+    }
+
+    const w = dims.allocWidth;
+    const h = dims.allocHeight;
+    this.allocWidth = w;
+    this.allocHeight = h;
+    this.allocBloomWidth = dims.allocBloomWidth;
+    this.allocBloomHeight = dims.allocBloomHeight;
     this.canvas.width = w;
     this.canvas.height = h;
     this.hasPrevFrame = false;
@@ -656,10 +719,8 @@ export class PathTracerGL {
       return tex;
     };
 
-    const bw = Math.max(32, Math.floor(w / 2));
-    const bh = Math.max(32, Math.floor(h / 2));
-    this.bloomWidth = bw;
-    this.bloomHeight = bh;
+    const bw = dims.allocBloomWidth;
+    const bh = dims.allocBloomHeight;
 
     const makeBloomTarget = (): DenoiseTarget => {
       const fbo = gl.createFramebuffer()!;
@@ -709,7 +770,7 @@ export class PathTracerGL {
     this.denoiseTargets = [makeDenoiseTarget(), makeDenoiseTarget()];
     this.bloomTargets = [makeBloomTarget(), makeBloomTarget()];
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.clearAccumulator();
+    this.applyActiveDimensions(dims);
   }
 
   public clearAccumulator() {
@@ -731,6 +792,47 @@ export class PathTracerGL {
 
   public getPassTimings(): PassTimings {
     return this.latestTimings;
+  }
+
+  public getVramStats(): VramStats {
+    const limitInfo = computeAvailableVramBytes({
+      backendType: this.backendType,
+      deviceMemoryGb: getBrowserDeviceMemoryGb(),
+    });
+    if (this.isDisposed) {
+      return assembleVramStats(
+        { renderTargetsBytes: 0, restirBytes: 0, sceneGeometryBytes: 0, texturesEnvBytes: 0 },
+        limitInfo
+      );
+    }
+
+    const allocPixels = this.allocWidth * this.allocHeight;
+    const allocBloomPixels = this.allocBloomWidth * this.allocBloomHeight;
+    const pingPongBytes = this.pingPong ? allocPixels * 16 * 4 * 2 : 0;
+    const denoiseBytes = this.denoiseTargets ? allocPixels * 16 * 2 : 0;
+    const bloomBytes = this.bloomTargets ? allocBloomPixels * 8 * 2 : 0;
+    const swapchainBytes = allocPixels * 4;
+    const renderTargetsBytes = pingPongBytes + denoiseBytes + bloomBytes + swapchainBytes + 8;
+
+    let sceneGeometryBytes = 0;
+    this.sceneTexBytes.forEach((bytes) => {
+      sceneGeometryBytes += bytes;
+    });
+
+    const nishitaBytes = this.nishitaWidth * this.nishitaHeight * 8;
+    const envBytes = this.envWidth * this.envHeight * 8;
+    const envCdfBytes = this.envCdfWidth * this.envCdfHeight * 16;
+    const texturesEnvBytes = this.surfaceMapsBytes + nishitaBytes + envBytes + envCdfBytes;
+
+    return assembleVramStats(
+      {
+        renderTargetsBytes,
+        restirBytes: 0,
+        sceneGeometryBytes,
+        texturesEnvBytes,
+      },
+      limitInfo
+    );
   }
 
   private deleteFrameQueries(frame: PendingFrameQueries) {
@@ -842,33 +944,29 @@ export class PathTracerGL {
     right: [number, number, number];
     up: [number, number, number];
   } {
-    const yawRad = (cam.yaw * Math.PI) / 180;
-    const pitchRad = (cam.pitch * Math.PI) / 180;
+    return computeCameraBasis(cam);
+  }
 
-    const cp = Math.cos(pitchRad);
-    const sp = Math.sin(pitchRad);
-    const cy = Math.cos(yawRad);
-    const sy = Math.sin(yawRad);
-
-    const fx = sy * cp;
-    const fy = -sp;
-    const fz = cy * cp;
-    const fLen = Math.hypot(fx, fy, fz) || 1;
-    const forward: [number, number, number] = [fx / fLen, fy / fLen, fz / fLen];
-
-    const rx = 1 * fz - 0 * fy;
-    const ry = 0 * fx - 0 * fz;
-    const rz = 0 * fy - 1 * fx;
-    const rLen = Math.hypot(rx, ry, rz) || 1;
-    const right: [number, number, number] = [rx / rLen, ry / rLen, rz / rLen];
-
-    const ux = forward[1] * right[2] - forward[2] * right[1];
-    const uy = forward[2] * right[0] - forward[0] * right[2];
-    const uz = forward[0] * right[1] - forward[1] * right[0];
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    const up: [number, number, number] = [ux / uLen, uy / uLen, uz / uLen];
-
-    return { forward, right, up };
+  private pollFences() {
+    const gl = this.gl;
+    while (this.fenceRing.length > 0) {
+      const oldest = this.fenceRing[0];
+      const status = gl.clientWaitSync(oldest.sync, 0, 0);
+      if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+        gl.deleteSync(oldest.sync);
+        this.fenceRing.shift();
+        const elapsed = Math.max(0.1, performance.now() - oldest.tStart);
+        if (oldest.rays > 0) {
+          const perRay = elapsed / oldest.rays;
+          this.avgRayMs = this.avgRayMs > 0 ? this.avgRayMs * 0.65 + perRay * 0.35 : perRay;
+        }
+      } else if (status === gl.WAIT_FAILED) {
+        gl.deleteSync(oldest.sync);
+        this.fenceRing.shift();
+      } else {
+        break;
+      }
+    }
   }
 
   public renderStep(
@@ -877,16 +975,36 @@ export class PathTracerGL {
     traceNewSample: boolean,
     isCameraMoving = false
   ) {
-    if (this.isDisposed || !this.pingPong || !this.denoiseTargets) return;
+    if (this.isDisposed || !this.pingPong || !this.denoiseTargets || this.width <= 0 || this.height <= 0) {
+      return;
+    }
     const gl = this.gl;
     const ext = this.timerExt;
 
     this.pollGpuQueries();
+    this.pollFences();
+
+    const plan = computeRenderDispatchPlan({
+      requestedRays: this.isSoftwareGl ? 1 : settings.raysPerPixel,
+      activePixels: this.width * this.height,
+      isCameraMoving,
+      traceNewSample,
+      avgRayMs: this.avgRayMs,
+      inFlightSubmits: this.fenceRing.length,
+    });
+    if (plan.skipFrame) {
+      gl.flush();
+      return;
+    }
+
     const canQuery = Boolean(ext && this.gpuTimerReliable && this.pendingFrames.length < 6);
     const frameSeq = ++this.queryFrameSeq;
     const nowMs = performance.now();
     const gpuTimerActive = Boolean(ext && this.gpuTimerReliable && this.latestTimings.isGpuTimer);
+    // Avoid blocking gl.finish() UI freezes at high resolutions (>~700k pixels)
+    const allowSyncProbe = this.width * this.height <= 700_000;
     const useSyncProbe =
+      allowSyncProbe &&
       !gpuTimerActive &&
       settings.showProfiler &&
       !isCameraMoving &&
@@ -1035,7 +1153,7 @@ export class PathTracerGL {
       gl.uniform3fv(this.getUniform(this.tracerProgram, 'u_fogColor'), hexToLinearRGB(settings.fogColor));
       gl.uniform1f(this.getUniform(this.tracerProgram, 'u_fogAnisotropy'), settings.fogAnisotropy);
 
-      const effRays = this.isSoftwareGl ? 1 : Math.max(1, Math.min(8, Math.round(settings.raysPerPixel)));
+      const effRays = plan.raysThisTurn;
       for (let r = 0; r < effRays; r++) {
         const readSet = this.pingPong[this.readIdx];
         const writeIdx = 1 - this.readIdx;
@@ -1157,6 +1275,18 @@ export class PathTracerGL {
 
     if (bloomActive && this.bloomTargets) {
       const [b0, b1] = this.bloomTargets;
+      const colorBounds = computeSubRectUvBounds(
+        this.width,
+        this.height,
+        this.allocWidth,
+        this.allocHeight
+      );
+      const bloomBounds = computeSubRectUvBounds(
+        this.bloomWidth,
+        this.bloomHeight,
+        this.allocBloomWidth,
+        this.allocBloomHeight
+      );
       gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, b0.fbo);
@@ -1166,24 +1296,44 @@ export class PathTracerGL {
       gl.uniform1i(this.getUniform(this.bloomExtractProgram, 'u_colorTex'), 0);
       gl.uniform2f(
         this.getUniform(this.bloomExtractProgram, 'u_texelSize'),
-        1.0 / this.width,
-        1.0 / this.height
+        colorBounds.stepX,
+        colorBounds.stepY
       );
       gl.uniform1f(
         this.getUniform(this.bloomExtractProgram, 'u_bloomThreshold'),
         settings.bloomThreshold
       );
+      gl.uniform2f(
+        this.getUniform(this.bloomExtractProgram, 'u_uvScale'),
+        colorBounds.scaleX,
+        colorBounds.scaleY
+      );
+      gl.uniform2f(
+        this.getUniform(this.bloomExtractProgram, 'u_uvMax'),
+        colorBounds.maxU,
+        colorBounds.maxV
+      );
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       gl.useProgram(this.bloomBlurProgram);
-      const stepX = 1.0 / this.bloomWidth;
-      const stepY = 1.0 / this.bloomHeight;
+      const stepX = bloomBounds.stepX;
+      const stepY = bloomBounds.stepY;
       const blurSteps: [number, number][] = [
         [stepX, 0],
         [0, stepY],
         [stepX * 1.8, 0],
         [0, stepY * 1.8],
       ];
+      gl.uniform2f(
+        this.getUniform(this.bloomBlurProgram, 'u_uvScale'),
+        bloomBounds.scaleX,
+        bloomBounds.scaleY
+      );
+      gl.uniform2f(
+        this.getUniform(this.bloomBlurProgram, 'u_uvMax'),
+        bloomBounds.maxU,
+        bloomBounds.maxV
+      );
       let srcTex = b0.tex;
       for (let i = 0; i < blurSteps.length; i++) {
         const dst = i % 2 === 0 ? b1 : b0;
@@ -1200,10 +1350,25 @@ export class PathTracerGL {
         srcTex = dst.tex;
       }
       bloomTexToBind = srcTex;
-      gl.viewport(0, 0, this.width, this.height);
     }
 
-    // Display pass to canvas
+    // Display pass to full canvas backing store (handles smooth sub-rect upscale during motion)
+    const dispColorBounds = computeSubRectUvBounds(
+      this.width,
+      this.height,
+      this.allocWidth,
+      this.allocHeight
+    );
+    const dispBloomBounds = bloomActive
+      ? computeSubRectUvBounds(
+          this.bloomWidth,
+          this.bloomHeight,
+          this.allocBloomWidth,
+          this.allocBloomHeight
+        )
+      : { scaleX: 1, scaleY: 1, maxU: 1, maxV: 1 };
+
+    gl.viewport(0, 0, this.allocWidth, this.allocHeight);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(this.displayProgram);
 
@@ -1252,6 +1417,26 @@ export class PathTracerGL {
     gl.uniform1f(
       this.getUniform(this.displayProgram, 'u_lensDistortion'),
       settings.lensDistortion
+    );
+    gl.uniform2f(
+      this.getUniform(this.displayProgram, 'u_colorUvScale'),
+      dispColorBounds.scaleX,
+      dispColorBounds.scaleY
+    );
+    gl.uniform2f(
+      this.getUniform(this.displayProgram, 'u_colorUvMax'),
+      dispColorBounds.maxU,
+      dispColorBounds.maxV
+    );
+    gl.uniform2f(
+      this.getUniform(this.displayProgram, 'u_bloomUvScale'),
+      dispBloomBounds.scaleX,
+      dispBloomBounds.scaleY
+    );
+    gl.uniform2f(
+      this.getUniform(this.displayProgram, 'u_bloomUvMax'),
+      dispBloomBounds.maxU,
+      dispBloomBounds.maxV
     );
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1310,6 +1495,16 @@ export class PathTracerGL {
         };
       }
     }
+
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (sync) {
+      this.fenceRing.push({
+        sync,
+        rays: !plan.skipTrace ? plan.raysThisTurn : 0,
+        tStart: nowMs,
+      });
+    }
+    gl.flush();
   }
 
   public exportPNG(sceneName: string) {
@@ -1331,6 +1526,8 @@ export class PathTracerGL {
     if (this.isDisposed) return;
     this.isDisposed = true;
     const gl = this.gl;
+    for (const f of this.fenceRing) gl.deleteSync(f.sync);
+    this.fenceRing = [];
     for (const frame of this.pendingFrames) this.deleteFrameQueries(frame);
     this.pendingFrames = [];
     if (this.pingPong) {

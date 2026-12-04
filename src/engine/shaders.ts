@@ -167,8 +167,12 @@ struct RTMaterial {
   float flakeNormalStrength;
   int procType;
   float procScale;
+  float procSeed;
   float procBump;
   float procRoughMod;
+  float procDensity;
+  float procSize;
+  float procIrregularity;
   vec3 procColor2;
   vec3 invRot0;
   vec3 invRot1;
@@ -256,8 +260,12 @@ RTMaterial fetchMaterial(int matID) {
   m.roughnessMapID = -1;
   m.procType = 0;
   m.procScale = 2.5;
+  m.procSeed = 0.0;
   m.procBump = 0.0;
   m.procRoughMod = 0.0;
+  m.procDensity = 0.55;
+  m.procSize = 0.5;
+  m.procIrregularity = 0.6;
   m.procColor2 = vec3(0.0);
   m.metallicMapID = -1;
   m.invRot0 = vec3(1.0, 0.0, 0.0);
@@ -314,6 +322,15 @@ RTMaterial fetchMaterial(int matID) {
     m.invRot1 = t12.xyz;
     m.invRot2 = t13.xyz;
     m.objPos = vec3(t11.w, t12.w, t13.w);
+  }
+  if (m.procType > 0) {
+    vec4 t15p = texelFetch(u_materialsTex, idxToCoord(base + 15), 0);
+    m.procSeed = clamp(t15p.y, 0.0, 100.0);
+    m.procDensity = clamp(t15p.z, 0.0, 1.0);
+    float packedVal = max(0.0, t15p.w);
+    float qSizeInt = floor(packedVal);
+    m.procSize = clamp(qSizeInt * 0.001, 0.0, 1.0);
+    m.procIrregularity = clamp((packedVal - qSizeInt - 0.002) / 0.994, 0.0, 1.0);
   }
   if (m.flakeAmount > 0.001) {
     vec4 t14 = texelFetch(u_materialsTex, idxToCoord(base + 14), 0);
@@ -816,35 +833,324 @@ float Fbm3D(vec3 p) {
   return sum;
 }
 
-void EvalProceduralPattern(int pType, vec3 p, float scale, out float factor, out float height) {
+vec3 RotateProcCoords(vec3 sp, float seed) {
+  if (abs(seed) < 0.0001) return sp;
+  float ay = seed * 1.1723;
+  float ax = seed * 0.7319;
+  float cy = cos(ay), sy = sin(ay);
+  float cx = cos(ax), sx = sin(ax);
+  float rx = sp.x * cy - sp.z * sy;
+  float rz1 = sp.x * sy + sp.z * cy;
+  float ry = sp.y * cx - rz1 * sx;
+  float rz = sp.y * sx + rz1 * cx;
+  vec3 shift = vec3(
+    sin(seed * 12.9898 + 0.37) * 29.7 + seed * 3.17,
+    cos(seed * 78.233 + 1.13) * 23.4 + seed * 4.71,
+    sin(seed * 39.425 + 2.41) * 31.9 + seed * 2.53
+  );
+  return vec3(rx, ry, rz) + shift;
+}
+
+vec3 TriplanarWeights(vec3 localN, float powerExp) {
+  vec3 an = max(abs(localN), vec3(1e-4));
+  vec3 pw = pow(an, vec3(powerExp));
+  return pw / max(1e-5, pw.x + pw.y + pw.z);
+}
+
+float EvalScratchPlane(vec2 uvIn, float amount, float sizeParam, float irreg, float seed) {
+  float maxScratch = 0.0;
+  for (int layer = 0; layer < 2; layer++) {
+    float lFloat = float(layer);
+    float freq = layer == 1 ? 3.85 : 2.2;
+    float angBias = (layer == 1 ? 1.85 : 0.35) + seed * 0.43;
+    vec2 uv = uvIn * freq + vec2(lFloat * 13.7, lFloat * -8.3);
+    vec2 baseC = floor(uv);
+    vec2 fracUV = uv - baseC;
+    float prob = mix(0.05, 0.96, amount) * (layer == 1 ? 0.85 : 1.0);
+
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        vec2 off = vec2(float(dx), float(dy));
+        vec2 cellId = baseC + off;
+        vec3 h1 = Hash33(vec3(cellId.x, cellId.y, seed * 0.37 + lFloat * 19.3 + 1.7));
+        vec3 h2 = Hash33(vec3(cellId.x * 1.3 + 7.1, cellId.y * 0.9 - 3.4, seed * 0.71 + lFloat * 11.1));
+        if (h1.x <= prob) {
+          vec2 center = off + vec2(0.15) + vec2(0.7) * h1.yz;
+          float ang = mix(angBias + (h2.x - 0.5) * 0.45, h2.x * 2.0 * PI, 0.22 + 0.78 * irreg);
+          vec2 dir = vec2(cos(ang), sin(ang));
+          vec2 perp = vec2(-dir.y, dir.x);
+          vec2 delta = fracUV - center;
+          float along = dot(delta, dir);
+          float across = dot(delta, perp);
+          float halfLen = mix(0.16, 0.62, sizeParam) * mix(1.0, 0.55 + 0.85 * h2.y, irreg);
+          float halfW = mix(0.005, 0.036, sizeParam) * mix(1.0, 0.65 + 0.7 * h2.z, irreg);
+          across += irreg * 0.14 * halfLen * sin((along / max(0.05, halfLen)) * 3.14159 + h2.y * 6.283);
+          float clampedAlong = clamp(along, -halfLen, halfLen);
+          float uFrac = abs(clampedAlong) / max(0.01, halfLen);
+          float taper = max(0.18, 1.0 - uFrac * uFrac);
+          float effW = max(0.002, halfW * taper);
+          float dNorm = length(vec2((along - clampedAlong) / max(0.004, effW), across / effW));
+          float sVal = (1.0 - smoothstep(0.32, 1.0, dNorm)) * mix(0.45, 1.0, h2.z) * (layer == 1 ? 0.82 : 1.0);
+          maxScratch = max(maxScratch, sVal);
+        }
+      }
+    }
+  }
+  return clamp(maxScratch, 0.0, 1.0);
+}
+
+void EvalGrassPlane(vec2 uvIn, float density, float sizeParam, float irreg, float seed, out float outFactor, out float outHeight) {
+  float bestCov = 0.0;
+  float bestH = 0.0;
+  float clump = Noise3D(vec3(uvIn * 0.9, seed * 0.27));
+  float soilH = 0.07 * Noise3D(vec3(uvIn * 7.5, seed * 0.41 + 3.2));
+
+  for (int layer = 0; layer < 2; layer++) {
+    float lFloat = float(layer);
+    float freq = layer == 1 ? 5.4 : 3.6;
+    vec2 uv = uvIn * freq + vec2(lFloat * 19.1, lFloat * -11.7);
+    vec2 baseC = floor(uv);
+    vec2 fracUV = uv - baseC;
+    float baseProb = mix(0.10, 0.99, density);
+    float prob = clamp(baseProb * mix(1.0, 0.5 + 0.85 * clump, irreg * 0.6), 0.03, 0.99);
+
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        vec2 off = vec2(float(dx), float(dy));
+        vec2 cellId = baseC + off;
+        vec3 h1 = Hash33(vec3(cellId.x, cellId.y, seed * 0.43 + lFloat * 23.7 + 5.1));
+        vec3 h2 = Hash33(vec3(cellId.x * 1.17 + 3.9, cellId.y * 0.83 - 7.2, seed * 0.67 + lFloat * 13.3));
+        if (h1.x <= prob) {
+          vec2 root = off + vec2(0.12) + vec2(0.76) * h1.yz;
+          float windSwirl = irreg * 0.85 * sin(uvIn.x * 1.4 - uvIn.y * 1.1 + seed * 0.2);
+          float ang = h2.x * 2.0 * PI + windSwirl;
+          vec2 dir = vec2(cos(ang), sin(ang));
+          vec2 perp = vec2(-dir.y, dir.x);
+          vec2 delta = fracUV - root;
+          float along = dot(delta, dir);
+          float across = dot(delta, perp);
+          float bLen = mix(0.24, 0.68, sizeParam) * mix(1.0, 0.62 + 0.72 * h2.y, irreg);
+          float bHalfW = mix(0.022, 0.088, sizeParam);
+          float uNorm = clamp(along / max(0.05, bLen), 0.0, 1.0);
+          across -= irreg * 0.22 * uNorm * uNorm * bLen * (h2.z - 0.5) * 2.0;
+          float wAtU = max(0.004, bHalfW * (1.0 - 0.86 * pow(uNorm, 1.2)));
+          float lenMask = smoothstep(-0.02, 0.05, along) * (1.0 - smoothstep(bLen * 0.90, bLen, along));
+          float widMask = 1.0 - smoothstep(wAtU * 0.42, wAtU, abs(across));
+          float bMask = lenMask * widMask;
+          if (bMask > 0.005) {
+            float rib = 1.0 - 0.16 * min(1.0, abs(across) / wAtU);
+            float hVal = bMask * (0.24 + 0.64 * uNorm + 0.12 * h2.z) * rib;
+            if (hVal > bestH) {
+              bestH = hVal;
+            }
+            bestCov = max(bestCov, bMask);
+          }
+        }
+      }
+    }
+  }
+  outFactor = clamp(bestCov * (0.72 + 0.28 * bestH), 0.0, 1.0);
+  outHeight = mix(soilH, bestH, bestCov);
+}
+
+void EvalGravel3D(vec3 sp, float density, float sizeParam, float irreg, float seed, out float outFactor, out float outHeight) {
+  vec3 scaledP = sp * 2.35;
+  vec3 wp = scaledP + irreg * (
+    0.20 * sin(scaledP.yzx * 2.3 + vec3(0.7, 2.1, 4.3))
+    + 0.09 * cos(scaledP.zxy * 4.7 + vec3(2.4, 0.8, 3.6))
+  );
+  vec3 baseCell = floor(wp);
+  vec3 fracP = wp - baseCell;
+
+  float d1Sq = 100.0;
+  float d2Sq = 100.0;
+  vec3 bestCell = baseCell;
+  vec3 bestDelta = vec3(0.0);
+
+  for (int z = -1; z <= 1; z++) {
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        vec3 off = vec3(float(x), float(y), float(z));
+        vec3 cellId = baseCell + off;
+        vec3 jitter = Hash33(cellId + vec3(seed * 0.13, seed * 0.29, seed * 0.41));
+        vec3 featurePos = off + mix(vec3(0.5), mix(vec3(0.12), vec3(0.88), jitter), 0.22 + 0.78 * irreg);
+        vec3 delta = fracP - featurePos;
+        float distSq = dot(delta, delta);
+        if (distSq < d1Sq) {
+          d2Sq = d1Sq;
+          d1Sq = distSq;
+          bestCell = cellId;
+          bestDelta = delta;
+        } else if (distSq < d2Sq) {
+          d2Sq = distSq;
+        }
+      }
+    }
+  }
+
+  vec3 h1 = Hash33(bestCell + vec3(11.3, 27.9, 5.1));
+  vec3 h2 = Hash33(bestCell + vec3(37.7, 13.1, 41.3));
+  float grit = Noise3D(scaledP * 5.2);
+  float presence = mix(0.20, 0.99, density);
+  if (h1.x > presence) {
+    outFactor = 0.08 * grit;
+    outHeight = 0.08 * grit;
+    return;
+  }
+
+  float d1 = sqrt(max(1e-8, d1Sq));
+  float d2 = sqrt(max(d1Sq, d2Sq));
+  float edgeGap = d2 - d1;
+  vec3 shardAxis = normalize(h2 * 2.0 - 1.0 + vec3(1e-4, 0.0, 0.0));
+  vec3 dir = bestDelta / max(1e-4, d1);
+  float elong = mix(1.0, 0.68 + 0.62 * abs(dot(dir, shardAxis)), irreg);
+  float facetWarp = irreg * 0.075 * sin(dot(bestDelta, shardAxis) * 16.0 + h1.y * 6.28318);
+  float shapedDist = d1 * elong + facetWarp;
+
+  float rad = mix(0.18, 0.47, sizeParam) * mix(1.0, 0.56 + 0.72 * h1.y, irreg);
+  float borderMask = smoothstep(0.012, 0.085, edgeGap);
+  float rockCov = (1.0 - smoothstep(rad * 0.76, rad, shapedDist)) * borderMask;
+  float dome = pow(clamp(1.0 - shapedDist / max(0.05, rad), 0.0, 1.0), mix(0.40, 0.78, irreg));
+  float rockH = 0.16 + 0.84 * dome + 0.06 * irreg * (grit - 0.5);
+  float tone = mix(0.28, 1.0, h2.x);
+
+  outFactor = mix(0.08 * grit, tone, rockCov);
+  outHeight = mix(0.08 * grit, rockH, rockCov);
+}
+
+void EvalFabricPlane(vec2 uvIn, float density, float threadSize, float irreg, float seed, out float outFactor, out float outHeight) {
+  float freqMult = mix(1.8, 5.4, density);
+  vec2 scaledUV = uvIn * freqMult;
+  vec2 wuv = scaledUV + irreg * 0.085 * vec2(
+    sin(scaledUV.y * 1.4 + seed * 0.73),
+    cos(scaledUV.x * 1.3 - seed * 0.59)
+  );
+  vec2 cell = floor(wuv);
+  vec2 f = fract(wuv);
+  int cx = int(cell.x);
+  int cy = int(cell.y);
+
+  vec3 hWarp = Hash33(vec3(cell.x, seed * 0.31, 1.7));
+  vec3 hWeft = Hash33(vec3(cell.y, seed * 0.47, 8.3));
+  float baseHalfW = mix(0.16, 0.48, threadSize) * mix(0.84, 1.06, density);
+  float warpHalfW = clamp(baseHalfW * mix(1.0, 0.82 + 0.36 * hWarp.x, irreg), 0.08, 0.495);
+  float weftHalfW = clamp(baseHalfW * mix(1.0, 0.82 + 0.36 * hWeft.x, irreg), 0.08, 0.495);
+
+  float dx = abs(f.x - 0.5);
+  float dy = abs(f.y - 0.5);
+  float warpMask = 1.0 - smoothstep(warpHalfW * 0.74, warpHalfW, dx);
+  float weftMask = 1.0 - smoothstep(weftHalfW * 0.74, weftHalfW, dy);
+
+  float ux = min(1.0, dx / max(0.05, warpHalfW));
+  float uy = min(1.0, dy / max(0.05, weftHalfW));
+  float warpArch = sqrt(max(0.0, 1.0 - ux * ux));
+  float weftArch = sqrt(max(0.0, 1.0 - uy * uy));
+
+  float warpParity = ((cx & 1) == 0) ? 0.0 : 1.0;
+  float weftParity = ((cy & 1) == 0) ? 0.0 : 1.0;
+  float warpWave = 0.5 + 0.5 * cos((wuv.y - 0.5 + warpParity) * PI);
+  float weftWave = 0.5 - 0.5 * cos((wuv.x - 0.5 + weftParity) * PI);
+
+  float twistWarp = 0.06 * sin(wuv.y * 16.0 + dx * 24.0);
+  float twistWeft = 0.06 * sin(wuv.x * 16.0 + dy * 24.0);
+  float warpZ = warpMask * warpArch * (0.35 + 0.65 * warpWave);
+  float weftZ = weftMask * weftArch * (0.35 + 0.65 * weftWave);
+
+  if (warpZ >= weftZ && warpMask > 0.02) {
+    outFactor = clamp(0.08 + irreg * (hWarp.y - 0.5) * 0.18, 0.0, 1.0);
+    outHeight = max(0.0, warpZ + twistWarp);
+  } else if (weftMask > 0.02) {
+    outFactor = clamp(0.92 + irreg * (hWeft.y - 0.5) * 0.18, 0.0, 1.0);
+    outHeight = max(0.0, weftZ + twistWeft);
+  } else {
+    outFactor = 0.5;
+    outHeight = 0.0;
+  }
+}
+
+void EvalProceduralPattern(
+  int pType,
+  vec3 p,
+  vec3 localN,
+  float scale,
+  float seed,
+  float density,
+  float detailSize,
+  float irreg,
+  out float factor,
+  out float height
+) {
   factor = 0.0;
   height = 0.0;
+  vec3 sp = RotateProcCoords(p * scale, seed);
+  bool hasSeed = abs(seed) >= 0.0001;
   if (pType == 1) {
     // 3D Checkerboard
-    ivec3 c = ivec3(floor(p * scale + 1e-4));
+    ivec3 c = ivec3(floor(sp + 1e-4));
     factor = float((c.x + c.y + c.z) & 1);
-    vec3 f = abs(fract(p * scale) - 0.5);
+    vec3 f = abs(fract(sp) - 0.5);
     float edge = max(max(f.x, f.y), f.z);
     height = 1.0 - smoothstep(0.45, 0.5, edge);
   } else if (pType == 2) {
     // Marble veins
-    float turb = Fbm3D(p * scale);
-    float v = 0.5 + 0.5 * sin(p.x * scale * 2.4 + p.y * scale * 1.1 + 5.2 * turb);
-    factor = pow(v, 0.55);
+    float turb = Fbm3D(sp);
+    float warpAmp = hasSeed ? (5.2 + 1.45 * sin(seed * 1.91)) : 5.2;
+    float v = 0.5 + 0.5 * sin(sp.x * 2.4 + sp.y * 1.1 + warpAmp * turb);
+    factor = pow(max(v, 0.0), 0.55);
     height = factor;
   } else if (pType == 3) {
     // Concentric wood grain rings
-    vec3 wp = p * scale;
-    float warp = Fbm3D(wp * 0.65) * 1.8;
-    float r = length(wp.xz + vec2(warp * 0.35, warp * 0.25)) * 4.5 + warp;
+    vec2 coreShift = hasSeed ? vec2(sin(seed * 2.13), cos(seed * 3.47)) * 0.9 : vec2(0.0);
+    float warp = Fbm3D(sp * 0.65) * 1.8;
+    float r = length(sp.xz + coreShift + vec2(warp * 0.35, warp * 0.25)) * 4.5 + warp;
     float ring = 0.5 + 0.5 * sin(r * PI);
-    factor = smoothstep(0.15, 0.85, pow(ring, 0.65));
+    factor = smoothstep(0.15, 0.85, pow(max(ring, 0.0), 0.65));
     height = factor;
   } else if (pType == 4) {
-    // 3D FBM Noise
-    float n = clamp(Fbm3D(p * scale) * 1.25 - 0.12, 0.0, 1.0);
+    // 3D FBM Noise (domain-warped when seeded)
+    vec3 np = sp;
+    if (hasSeed) {
+      float dWarp = 0.35 * (0.5 + 0.5 * cos(seed * 2.71));
+      vec3 flow = vec3(
+        Fbm3D(sp + vec3(5.2, 1.3, 8.7)) - 0.5,
+        Fbm3D(sp + vec3(11.4, 3.9, 2.1)) - 0.5,
+        Fbm3D(sp + vec3(1.7, 9.5, 6.4)) - 0.5
+      );
+      np = sp + flow * (dWarp * 2.4);
+    }
+    float n = clamp(Fbm3D(np) * 1.25 - 0.12, 0.0, 1.0);
     factor = n;
     height = n;
+  } else if (pType == 5) {
+    // Surface Scratches (triplanar)
+    vec3 w = TriplanarWeights(localN, 4.0);
+    float sYZ = EvalScratchPlane(sp.yz + vec2(17.3, 9.1), density, detailSize, irreg, seed);
+    float sXZ = EvalScratchPlane(sp.xz + vec2(31.7, 23.4), density, detailSize, irreg, seed + 3.1);
+    float sXY = EvalScratchPlane(sp.xy, density, detailSize, irreg, seed + 6.7);
+    float mask = clamp(sYZ * w.x + sXZ * w.y + sXY * w.z, 0.0, 1.0);
+    factor = mask;
+    height = -mask;
+  } else if (pType == 6) {
+    // Grass Blades (triplanar)
+    vec3 w = TriplanarWeights(localN, 5.0);
+    float fYZ, hYZ, fXZ, hXZ, fXY, hXY;
+    EvalGrassPlane(sp.yz + vec2(17.3, 9.1), density, detailSize, irreg, seed, fYZ, hYZ);
+    EvalGrassPlane(sp.xz + vec2(31.7, 23.4), density, detailSize, irreg, seed + 2.7, fXZ, hXZ);
+    EvalGrassPlane(sp.xy, density, detailSize, irreg, seed + 5.9, fXY, hXY);
+    factor = clamp(fYZ * w.x + fXZ * w.y + fXY * w.z, 0.0, 1.0);
+    height = hYZ * w.x + hXZ * w.y + hXY * w.z;
+  } else if (pType == 7) {
+    // 3D Cellular Gravel
+    EvalGravel3D(sp, density, detailSize, irreg, seed, factor, height);
+  } else if (pType == 8) {
+    // Woven Fabric (triplanar)
+    vec3 w = TriplanarWeights(localN, 6.0);
+    float fYZ, hYZ, fXZ, hXZ, fXY, hXY;
+    EvalFabricPlane(sp.yz + vec2(17.3, 9.1), density, detailSize, irreg, seed, fYZ, hYZ);
+    EvalFabricPlane(sp.xz + vec2(31.7, 23.4), density, detailSize, irreg, seed + 4.1, fXZ, hXZ);
+    EvalFabricPlane(sp.xy, density, detailSize, irreg, seed + 8.3, fXY, hXY);
+    factor = clamp(fYZ * w.x + fXZ * w.y + fXY * w.z, 0.0, 1.0);
+    height = hYZ * w.x + hXZ * w.y + hXY * w.z;
   }
 }
 
@@ -1501,7 +1807,7 @@ bool CastRayCore(
   bool found = false;
 
   vec3 invDir = 1.0 / (ray.direction + 1e-9);
-  int nodeStack[32];
+  int nodeStack[40];
   int stackPtr = 0;
   nodeStack[stackPtr++] = 0;
 
@@ -1554,11 +1860,11 @@ bool CastRayCore(
         float distLeft = IntersectAABB(fetchNode(leftIndex).bounds, ray.origin, invDir);
         float distRight = IntersectAABB(fetchNode(rightIndex).bounds, ray.origin, invDir);
         if (distLeft > distRight) {
-          if (distLeft < bestHit.barycentrics.x) nodeStack[stackPtr++] = leftIndex;
-          if (distRight < bestHit.barycentrics.x) nodeStack[stackPtr++] = rightIndex;
+          if (distLeft < bestHit.barycentrics.x && stackPtr < 39) nodeStack[stackPtr++] = leftIndex;
+          if (distRight < bestHit.barycentrics.x && stackPtr < 39) nodeStack[stackPtr++] = rightIndex;
         } else {
-          if (distRight < bestHit.barycentrics.x) nodeStack[stackPtr++] = rightIndex;
-          if (distLeft < bestHit.barycentrics.x) nodeStack[stackPtr++] = leftIndex;
+          if (distRight < bestHit.barycentrics.x && stackPtr < 39) nodeStack[stackPtr++] = rightIndex;
+          if (distLeft < bestHit.barycentrics.x && stackPtr < 39) nodeStack[stackPtr++] = leftIndex;
         }
       }
     }
@@ -2282,16 +2588,28 @@ vec3 TraceRay(
 
     // 3D Object-Space Procedural Textures (seam-free across primitives & meshes)
     if (mat.procType > 0) {
+      vec3 localN = normalize(vec3(dot(mat.invRot0, N), dot(mat.invRot1, N), dot(mat.invRot2, N)));
       float pat, h0;
-      EvalProceduralPattern(mat.procType, localP, mat.procScale, pat, h0);
+      EvalProceduralPattern(
+        mat.procType,
+        localP,
+        localN,
+        mat.procScale,
+        mat.procSeed,
+        mat.procDensity,
+        mat.procSize,
+        mat.procIrregularity,
+        pat,
+        h0
+      );
       albedo = mix(albedo, mat.procColor2, pat);
       roughness = clamp(roughness + (pat - 0.5) * mat.procRoughMod, 0.02, 1.0);
       if (mat.procBump > 0.001) {
         float eps = 0.012 / max(0.25, mat.procScale);
         float pDummy, hx, hy, hz;
-        EvalProceduralPattern(mat.procType, localP + vec3(eps, 0.0, 0.0), mat.procScale, pDummy, hx);
-        EvalProceduralPattern(mat.procType, localP + vec3(0.0, eps, 0.0), mat.procScale, pDummy, hy);
-        EvalProceduralPattern(mat.procType, localP + vec3(0.0, 0.0, eps), mat.procScale, pDummy, hz);
+        EvalProceduralPattern(mat.procType, localP + vec3(eps, 0.0, 0.0), localN, mat.procScale, mat.procSeed, mat.procDensity, mat.procSize, mat.procIrregularity, pDummy, hx);
+        EvalProceduralPattern(mat.procType, localP + vec3(0.0, eps, 0.0), localN, mat.procScale, mat.procSeed, mat.procDensity, mat.procSize, mat.procIrregularity, pDummy, hy);
+        EvalProceduralPattern(mat.procType, localP + vec3(0.0, 0.0, eps), localN, mat.procScale, mat.procSeed, mat.procDensity, mat.procSize, mat.procIrregularity, pDummy, hz);
         vec3 gLoc = vec3(hx - h0, hy - h0, hz - h0) / eps;
         vec3 gWorld = mat.invRot0 * gLoc.x + mat.invRot1 * gLoc.y + mat.invRot2 * gLoc.z;
         vec3 surfGrad = gWorld - dot(gWorld, N) * N;
@@ -2856,7 +3174,7 @@ void main() {
           );
           vec2 prevUV = prevNDC * 0.5 + 0.5;
           if (prevUV.x >= 0.0 && prevUV.x <= 1.0 && prevUV.y >= 0.0 && prevUV.y <= 1.0) {
-            ivec2 prevRes = textureSize(u_prevAccum, 0);
+            ivec2 prevRes = u_resolution;
             vec2 prevF = prevUV * vec2(prevRes) - 0.5;
             ivec2 p0 = ivec2(floor(prevF));
             vec2 frac = clamp(prevF - vec2(p0), 0.0, 1.0);
@@ -3096,16 +3414,19 @@ out vec4 fragColor;
 uniform sampler2D u_colorTex;
 uniform vec2 u_texelSize;
 uniform float u_bloomThreshold;
+uniform vec2 u_uvScale;
+uniform vec2 u_uvMax;
 
 void main() {
   // 3x3 firefly-rejecting downsample: isolated 1px HDR spikes are clamped before bloom blur
   // so they never blossom into 30px soft glowing RGB spots, while genuine lights >=2px pass intact.
+  vec2 centerUV = clamp(v_uv * u_uvScale, vec2(0.0), u_uvMax);
   float max1 = 0.0;
   float max2 = 0.0;
 
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
-      vec2 suv = clamp(v_uv + vec2(float(dx), float(dy)) * u_texelSize, vec2(0.0), vec2(1.0));
+      vec2 suv = clamp(centerUV + vec2(float(dx), float(dy)) * u_texelSize, vec2(0.0), u_uvMax);
       vec3 s = max(texture(u_colorTex, suv).rgb, vec3(0.0));
       float l = max(s.r, max(s.g, s.b));
       if (l > max1) {
@@ -3122,7 +3443,7 @@ void main() {
   vec3 avgColor = vec3(0.0);
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
-      vec2 suv = clamp(v_uv + vec2(float(dx), float(dy)) * u_texelSize, vec2(0.0), vec2(1.0));
+      vec2 suv = clamp(centerUV + vec2(float(dx), float(dy)) * u_texelSize, vec2(0.0), u_uvMax);
       vec3 s = max(texture(u_colorTex, suv).rgb, vec3(0.0));
       float l = max(s.r, max(s.g, s.b));
       if (l > spikeTrigger) {
@@ -3155,14 +3476,17 @@ out vec4 fragColor;
 
 uniform sampler2D u_tex;
 uniform vec2 u_texelStep;
+uniform vec2 u_uvScale;
+uniform vec2 u_uvMax;
 
 void main() {
   const float weights[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
-  vec3 result = texture(u_tex, v_uv).rgb * weights[0];
+  vec2 uv = clamp(v_uv * u_uvScale, vec2(0.0), u_uvMax);
+  vec3 result = texture(u_tex, uv).rgb * weights[0];
   for (int i = 1; i < 5; i++) {
     vec2 off = u_texelStep * float(i);
-    result += texture(u_tex, clamp(v_uv + off, vec2(0.0), vec2(1.0))).rgb * weights[i];
-    result += texture(u_tex, clamp(v_uv - off, vec2(0.0), vec2(1.0))).rgb * weights[i];
+    result += texture(u_tex, clamp(uv + off, vec2(0.0), u_uvMax)).rgb * weights[i];
+    result += texture(u_tex, clamp(uv - off, vec2(0.0), u_uvMax)).rgb * weights[i];
   }
   fragColor = vec4(result, 1.0);
 }
@@ -3192,6 +3516,10 @@ uniform float u_temperature;
 uniform float u_vignette;
 uniform float u_chromaticAberration;
 uniform float u_lensDistortion;
+uniform vec2 u_colorUvScale;
+uniform vec2 u_colorUvMax;
+uniform vec2 u_bloomUvScale;
+uniform vec2 u_bloomUvMax;
 
 vec3 ToneMapACES(vec3 x) {
   float a = 2.51;
@@ -3239,9 +3567,10 @@ vec3 heatmap(float v) {
 }
 
 void main() {
-  vec4 moments = texture(u_momentsTex, v_uv);
-  vec4 norm = texture(u_normalTex, v_uv);
-  vec4 alb = texture(u_albedoTex, v_uv);
+  vec2 auxUV = clamp(v_uv * u_colorUvScale, vec2(0.0), u_colorUvMax);
+  vec4 moments = texture(u_momentsTex, auxUV);
+  vec4 norm = texture(u_normalTex, auxUV);
+  vec4 alb = texture(u_albedoTex, auxUV);
 
   vec3 outputColor = vec3(0.0);
 
@@ -3254,16 +3583,19 @@ void main() {
     vec3 hdr;
     if (u_chromaticAberration > 0.001) {
       vec2 caOffset = centered * (u_chromaticAberration * 0.009 * sqrt(max(0.0, r2)));
-      float hdrR = max(texture(u_colorTex, clamp(baseUV + caOffset, vec2(0.0), vec2(1.0))).r, 0.0);
-      float hdrG = max(texture(u_colorTex, baseUV).g, 0.0);
-      float hdrB = max(texture(u_colorTex, clamp(baseUV - caOffset, vec2(0.0), vec2(1.0))).b, 0.0);
+      vec2 uvR = clamp(clamp(baseUV + caOffset, vec2(0.0), vec2(1.0)) * u_colorUvScale, vec2(0.0), u_colorUvMax);
+      vec2 uvG = clamp(baseUV * u_colorUvScale, vec2(0.0), u_colorUvMax);
+      vec2 uvB = clamp(clamp(baseUV - caOffset, vec2(0.0), vec2(1.0)) * u_colorUvScale, vec2(0.0), u_colorUvMax);
+      float hdrR = max(texture(u_colorTex, uvR).r, 0.0);
+      float hdrG = max(texture(u_colorTex, uvG).g, 0.0);
+      float hdrB = max(texture(u_colorTex, uvB).b, 0.0);
       hdr = vec3(hdrR, hdrG, hdrB);
     } else {
-      hdr = max(texture(u_colorTex, baseUV).rgb, vec3(0.0));
+      hdr = max(texture(u_colorTex, clamp(baseUV * u_colorUvScale, vec2(0.0), u_colorUvMax)).rgb, vec3(0.0));
     }
 
     if (u_bloomEnabled == 1 && u_bloomIntensity > 0.001) {
-      hdr += max(texture(u_bloomTex, baseUV).rgb, vec3(0.0)) * u_bloomIntensity;
+      hdr += max(texture(u_bloomTex, clamp(baseUV * u_bloomUvScale, vec2(0.0), u_bloomUvMax)).rgb, vec3(0.0)) * u_bloomIntensity;
     }
 
     // White balance temperature shift & Exposure EV

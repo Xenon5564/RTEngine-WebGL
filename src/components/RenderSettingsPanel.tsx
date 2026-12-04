@@ -23,6 +23,7 @@ import {
   RESOLUTION_PRESET_OPTIONS,
 } from '../engine/resolutionUtils';
 import {
+  PreferredBackendType,
   RenderSettings,
   RenderStats,
   ResolutionPreset,
@@ -41,6 +42,7 @@ interface RenderSettingsPanelProps {
   selectedObject: SceneObject | null;
   customPresets: CustomMaterialPreset[];
   maxTextureSize?: number;
+  backendNotice?: string | null;
   hdriLoading?: boolean;
   hdriError?: string | null;
   onApplyMaterialPreset: (objectId: string, patch: Partial<SceneObject>) => void;
@@ -74,6 +76,7 @@ export const RenderSettingsPanel: React.FC<RenderSettingsPanelProps> = ({
   selectedObject,
   customPresets,
   maxTextureSize = MAX_RENDER_DIM,
+  backendNotice = null,
   hdriLoading = false,
   hdriError = null,
   onApplyMaterialPreset,
@@ -174,6 +177,37 @@ export const RenderSettingsPanel: React.FC<RenderSettingsPanelProps> = ({
             Profiler
           </button>
         </div>
+
+        <div className="pt-1 space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-zinc-400">Graphics Backend</span>
+            <span
+              className={`font-mono text-[10px] ${
+                stats.backend === 'webgpu' ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              Active: {stats.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}
+            </span>
+          </div>
+          <select
+            aria-label="Graphics Backend"
+            value={settings.preferredBackend}
+            onChange={(e) =>
+              onUpdateSettings(
+                { preferredBackend: e.target.value as PreferredBackendType },
+                true
+              )
+            }
+            className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
+          >
+            <option value="auto">Auto (WebGPU + Fallback)</option>
+            <option value="webgpu">WebGPU Compute</option>
+            <option value="webgl2">WebGL2</option>
+          </select>
+          {backendNotice && (
+            <div className="text-[10px] text-zinc-400 leading-snug">{backendNotice}</div>
+          )}
+        </div>
       </div>
 
       {/* Quick Material Preset Library */}
@@ -209,8 +243,30 @@ export const RenderSettingsPanel: React.FC<RenderSettingsPanelProps> = ({
           />
         </label>
 
+        <label
+          className={`flex items-center justify-between text-[11px] ${
+            stats.backend === 'webgpu' && settings.enableNEE
+              ? 'cursor-pointer'
+              : 'cursor-not-allowed opacity-50'
+          }`}
+          title="Spatiotemporal reservoir resampling for direct lights & environment (WebGPU + NEE)"
+        >
+          <span className="text-zinc-300">
+            ReSTIR Direct Resampling{stats.backend !== 'webgpu' ? ' (WebGPU)' : ''}
+          </span>
+          <input
+            type="checkbox"
+            checked={settings.enableReSTIR}
+            disabled={stats.backend !== 'webgpu' || !settings.enableNEE}
+            onChange={(e) => onUpdateSettings({ enableReSTIR: e.target.checked }, true)}
+            className="accent-amber-500"
+          />
+        </label>
+
         <label className="flex items-center justify-between text-[11px] cursor-pointer">
-          <span className="text-zinc-300">A-Trous Spatial Denoiser</span>
+          <span className="text-zinc-300">
+            {stats.backend === 'webgpu' ? 'SVGF Variance Denoiser' : 'A-Trous Spatial Denoiser'}
+          </span>
           <input
             type="checkbox"
             checked={settings.enableDenoiser}

@@ -78,6 +78,10 @@ const VALID_PROCEDURAL_TYPES = new Set<ProceduralTexType>([
   'marble',
   'wood',
   'noise',
+  'scratches',
+  'grass',
+  'gravel',
+  'fabric',
 ]);
 
 const CRC32_TABLE = (() => {
@@ -229,9 +233,13 @@ export function extractMaterialPatchFromObject(obj: SceneObject): Partial<SceneO
 
     proceduralTexType: obj.proceduralTexType,
     proceduralScale: obj.proceduralScale,
+    proceduralSeed: obj.proceduralSeed,
     proceduralColor2: obj.proceduralColor2,
     proceduralBump: obj.proceduralBump,
     proceduralRoughnessMod: obj.proceduralRoughnessMod,
+    proceduralDensity: obj.proceduralDensity ?? 0.55,
+    proceduralDetailSize: obj.proceduralDetailSize ?? 0.5,
+    proceduralIrregularity: obj.proceduralIrregularity ?? 0.6,
   };
 
   return sanitizeMaterialPatch(raw);
@@ -298,9 +306,13 @@ export function sanitizeMaterialPatch(raw: Partial<SceneObject>): Partial<SceneO
 
     proceduralTexType: procType,
     proceduralScale: clampNum(raw.proceduralScale, 4, 0.2, 50),
+    proceduralSeed: clampNum(raw.proceduralSeed, 0, 0, 100),
     proceduralColor2: isValidHexColor(raw.proceduralColor2) ? raw.proceduralColor2 : '#262626',
     proceduralBump: clampNum(raw.proceduralBump, 0, 0, 2),
     proceduralRoughnessMod: clampNum(raw.proceduralRoughnessMod, 0, -0.5, 0.5),
+    proceduralDensity: clampNum(raw.proceduralDensity, 0.55, 0, 1),
+    proceduralDetailSize: clampNum(raw.proceduralDetailSize, 0.5, 0, 1),
+    proceduralIrregularity: clampNum(raw.proceduralIrregularity, 0.6, 0, 1),
 
     albedoMapId: -1,
     normalMapId: -1,

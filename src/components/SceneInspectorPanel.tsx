@@ -1184,81 +1184,214 @@ export const SceneInspectorPanel: React.FC<SceneInspectorPanelProps> = ({
 
               <FeatureSwitchCard
                 title="3D Procedural Texture"
-                subtitle="Seam-free object-space checker, marble, wood, noise"
+                subtitle="Checker, marble, wood, noise, scratches, grass, gravel & fabric"
                 enabled={featProcedural}
                 onToggle={(enabled) => toggleFeature(selected, 'procedural', enabled)}
               >
-                <div className="space-y-1">
-                  <span className="text-[11px] text-zinc-400 block">Pattern</span>
-                  <select
-                    aria-label="Procedural Pattern"
-                    value={
-                      selected.proceduralTexType === 'none'
-                        ? 'marble'
-                        : selected.proceduralTexType
-                    }
-                    onChange={(e) =>
-                      onUpdateMaterial(selected.id, {
-                        enableProceduralTex: true,
-                        proceduralTexType: e.target.value as ProceduralTexType,
-                      })
-                    }
-                    className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="checker">3D Checker Tiles</option>
-                    <option value="marble">Veined Marble</option>
-                    <option value="wood">Wood Grain Rings</option>
-                    <option value="noise">Turbulent Noise</option>
-                  </select>
-                </div>
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-400">Secondary Color</span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-zinc-400">{selected.proceduralColor2}</span>
-                    <input
-                      type="color"
-                      aria-label="Procedural Secondary Color"
-                      value={selected.proceduralColor2}
-                      onChange={(e) =>
-                        onUpdateMaterial(selected.id, { proceduralColor2: e.target.value })
-                      }
-                      className="w-7 h-5 rounded cursor-pointer bg-transparent border border-zinc-700"
-                    />
-                  </div>
-                </div>
-                <TooltipSlider
-                  label="Pattern Scale"
-                  tooltip="Adjusts the spatial frequency of the 3D procedural pattern across object space."
-                  value={selected.proceduralScale}
-                  min={0.2}
-                  max={20}
-                  step={0.2}
-                  onChange={(proceduralScale) =>
-                    onUpdateMaterial(selected.id, { proceduralScale })
-                  }
-                />
-                <TooltipSlider
-                  label="Bump Relief"
-                  tooltip="Perturbs surface normals using the 3D procedural field for physical tactile micro-relief."
-                  value={selected.proceduralBump}
-                  min={0}
-                  max={2}
-                  step={0.05}
-                  onChange={(proceduralBump) =>
-                    onUpdateMaterial(selected.id, { proceduralBump })
-                  }
-                />
-                <TooltipSlider
-                  label="Roughness Variation"
-                  tooltip="Modulates surface roughness across veins, rings, or noise bands."
-                  value={selected.proceduralRoughnessMod}
-                  min={-0.5}
-                  max={0.5}
-                  step={0.02}
-                  onChange={(proceduralRoughnessMod) =>
-                    onUpdateMaterial(selected.id, { proceduralRoughnessMod })
-                  }
-                />
+                {(() => {
+                  const activeProc: ProceduralTexType =
+                    selected.proceduralTexType === 'none'
+                      ? 'marble'
+                      : selected.proceduralTexType;
+                  const hasMicroControls =
+                    activeProc === 'scratches' ||
+                    activeProc === 'grass' ||
+                    activeProc === 'gravel' ||
+                    activeProc === 'fabric';
+                  const color2Label =
+                    activeProc === 'scratches'
+                      ? 'Scratch Color'
+                      : activeProc === 'grass'
+                        ? 'Grass Blade Color'
+                        : activeProc === 'gravel'
+                          ? 'Rock Color'
+                          : activeProc === 'fabric'
+                            ? 'Weft Thread Color'
+                            : 'Secondary Color';
+                  const densityMeta =
+                    activeProc === 'scratches'
+                      ? {
+                          label: 'Scratch Amount',
+                          tooltip: 'Controls how many scratches cover the surface.',
+                        }
+                      : activeProc === 'grass'
+                        ? {
+                            label: 'Blade Density',
+                            tooltip: 'Controls grass blade coverage versus the base ground color.',
+                          }
+                        : activeProc === 'gravel'
+                          ? {
+                              label: 'Rock Density',
+                              tooltip: 'Controls how tightly packed the gravel rocks are on the surface.',
+                            }
+                          : {
+                              label: 'Weave Density',
+                              tooltip: 'Controls thread count and weave tightness across the fabric.',
+                            };
+                  const sizeMeta =
+                    activeProc === 'scratches'
+                      ? {
+                          label: 'Scratch Size',
+                          tooltip: 'Adjusts length and thickness of individual scratches.',
+                        }
+                      : activeProc === 'grass'
+                        ? {
+                            label: 'Blade Size',
+                            tooltip: 'Adjusts grass blade width and length.',
+                          }
+                        : activeProc === 'gravel'
+                          ? {
+                              label: 'Rock Size',
+                              tooltip: 'Adjusts pebble diameter inside each cellular pocket.',
+                            }
+                          : {
+                              label: 'Thread Size',
+                              tooltip: 'Adjusts thickness of individual warp and weft yarns.',
+                            };
+                  const irregMeta =
+                    activeProc === 'scratches'
+                      ? {
+                          label: 'Scratch Irregularity',
+                          tooltip: 'Blends between parallel brushed scratches and chaotic curved gouges.',
+                        }
+                      : activeProc === 'grass'
+                        ? {
+                            label: 'Blade Irregularity',
+                            tooltip: 'Adds organic clumping, wind swirl, and blade curl.',
+                          }
+                        : activeProc === 'gravel'
+                          ? {
+                              label: 'Rock Irregularity',
+                              tooltip: 'Shifts stones from smooth rounded pebbles to jagged angular gravel.',
+                            }
+                          : {
+                              label: 'Weave Irregularity',
+                              tooltip: 'Adds natural linen slub and hand-woven fiber variation.',
+                            };
+                  return (
+                    <>
+                      <div className="space-y-1">
+                        <span className="text-[11px] text-zinc-400 block">Pattern</span>
+                        <select
+                          aria-label="Procedural Pattern"
+                          value={activeProc}
+                          onChange={(e) =>
+                            onUpdateMaterial(selected.id, {
+                              enableProceduralTex: true,
+                              proceduralTexType: e.target.value as ProceduralTexType,
+                            })
+                          }
+                          className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
+                        >
+                          <option value="checker">3D Checker Tiles</option>
+                          <option value="marble">Veined Marble</option>
+                          <option value="wood">Wood Grain Rings</option>
+                          <option value="noise">Turbulent Noise</option>
+                          <option value="scratches">Surface Scratches</option>
+                          <option value="grass">Grass Blades</option>
+                          <option value="gravel">Gravel Stones</option>
+                          <option value="fabric">Woven Fabric</option>
+                        </select>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-zinc-400">{color2Label}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-zinc-400">{selected.proceduralColor2}</span>
+                          <input
+                            type="color"
+                            aria-label="Procedural Secondary Color"
+                            value={selected.proceduralColor2}
+                            onChange={(e) =>
+                              onUpdateMaterial(selected.id, { proceduralColor2: e.target.value })
+                            }
+                            className="w-7 h-5 rounded cursor-pointer bg-transparent border border-zinc-700"
+                          />
+                        </div>
+                      </div>
+                      <TooltipSlider
+                        label="Pattern Scale"
+                        tooltip="Adjusts the overall spatial frequency of the 3D procedural pattern."
+                        value={selected.proceduralScale}
+                        min={0.2}
+                        max={20}
+                        step={0.2}
+                        onChange={(proceduralScale) =>
+                          onUpdateMaterial(selected.id, { proceduralScale })
+                        }
+                      />
+                      <TooltipSlider
+                        label="Pattern Seed"
+                        tooltip="Reshapes the procedural pattern layout without changing scale."
+                        value={selected.proceduralSeed ?? 0}
+                        min={0}
+                        max={100}
+                        step={1}
+                        onChange={(proceduralSeed) =>
+                          onUpdateMaterial(selected.id, { proceduralSeed })
+                        }
+                      />
+                      {hasMicroControls && (
+                        <>
+                          <TooltipSlider
+                            label={densityMeta.label}
+                            tooltip={densityMeta.tooltip}
+                            value={selected.proceduralDensity ?? 0.55}
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            onChange={(proceduralDensity) =>
+                              onUpdateMaterial(selected.id, { proceduralDensity })
+                            }
+                          />
+                          <TooltipSlider
+                            label={sizeMeta.label}
+                            tooltip={sizeMeta.tooltip}
+                            value={selected.proceduralDetailSize ?? 0.5}
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            onChange={(proceduralDetailSize) =>
+                              onUpdateMaterial(selected.id, { proceduralDetailSize })
+                            }
+                          />
+                          <TooltipSlider
+                            label={irregMeta.label}
+                            tooltip={irregMeta.tooltip}
+                            value={selected.proceduralIrregularity ?? 0.6}
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            onChange={(proceduralIrregularity) =>
+                              onUpdateMaterial(selected.id, { proceduralIrregularity })
+                            }
+                          />
+                        </>
+                      )}
+                      <TooltipSlider
+                        label="Bump Relief"
+                        tooltip="Perturbs surface normals using the 3D procedural field for physical tactile micro-relief."
+                        value={selected.proceduralBump}
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        onChange={(proceduralBump) =>
+                          onUpdateMaterial(selected.id, { proceduralBump })
+                        }
+                      />
+                      <TooltipSlider
+                        label="Roughness Variation"
+                        tooltip="Modulates surface roughness across veins, blades, rocks, threads, or scratches."
+                        value={selected.proceduralRoughnessMod}
+                        min={-0.5}
+                        max={0.5}
+                        step={0.02}
+                        onChange={(proceduralRoughnessMod) =>
+                          onUpdateMaterial(selected.id, { proceduralRoughnessMod })
+                        }
+                      />
+                    </>
+                  );
+                })()}
               </FeatureSwitchCard>
 
               <FeatureSwitchCard

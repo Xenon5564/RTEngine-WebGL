@@ -1,10 +1,12 @@
 import React from 'react';
 import { Activity, X } from 'lucide-react';
+import { formatBytes } from '../engine/profilerUtils';
 import { RenderStats } from '../engine/types';
 
 interface ProfilerOverlayProps {
   stats: RenderStats;
   enableNEE: boolean;
+  enableReSTIR?: boolean;
   enableDenoiser: boolean;
   fogEnabled: boolean;
   onClose: () => void;
@@ -13,6 +15,7 @@ interface ProfilerOverlayProps {
 export const ProfilerOverlay: React.FC<ProfilerOverlayProps> = ({
   stats,
   enableNEE,
+  enableReSTIR = false,
   enableDenoiser,
   fogEnabled,
   onClose,
@@ -29,6 +32,22 @@ export const ProfilerOverlay: React.FC<ProfilerOverlayProps> = ({
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
+
+  const { vram } = stats;
+  const hasLimit = vram.availableBytes > 0;
+  const rawPct = hasLimit ? (vram.usedBytes / vram.availableBytes) * 100 : 0;
+  const barPercent = hasLimit ? Math.max(2, Math.min(100, rawPct)) : 0;
+  const pctLabel = rawPct >= 10 ? rawPct.toFixed(0) : rawPct.toFixed(1);
+  const barFillClass = !hasLimit
+    ? 'fill-zinc-500'
+    : rawPct >= 90
+      ? 'fill-red-400'
+      : rawPct >= 70
+        ? 'fill-amber-400'
+        : 'fill-emerald-400';
+  const vramTooltip = hasLimit
+    ? `Tracked GPU allocations vs ${vram.limitLabel.toLowerCase()} (browsers hide physical VRAM for privacy).`
+    : 'Tracked GPU allocations (browser does not expose total VRAM or memory budget).';
 
   return (
     <div className="absolute top-3 right-3 z-20 w-64 rounded-lg bg-zinc-950/90 border border-white/10 p-3 text-xs shadow-lg pointer-events-auto">
@@ -47,12 +66,22 @@ export const ProfilerOverlay: React.FC<ProfilerOverlayProps> = ({
       </div>
 
       {/* Unboxed inline metadata summary */}
-      <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mb-2.5">
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400 mb-2.5">
+        <span className={stats.backend === 'webgpu' ? 'text-emerald-300 font-medium' : 'text-zinc-300'}>
+          {stats.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}
+        </span>
+        <span aria-hidden="true">·</span>
         <span>{stats.isGpuTimer ? 'GPU Timer' : 'GPU Sync'}</span>
         <span aria-hidden="true">·</span>
-        <span>{enableNEE ? 'NEE+MIS' : 'BSDF'}</span>
+        <span>
+          {enableNEE
+            ? stats.backend === 'webgpu' && enableReSTIR
+              ? 'NEE+ReSTIR'
+              : 'NEE+MIS'
+            : 'BSDF'}
+        </span>
         <span aria-hidden="true">·</span>
-        <span>{enableDenoiser ? 'A-Trous' : 'Raw'}</span>
+        <span>{enableDenoiser ? stats.denoiserLabel : 'Raw'}</span>
         {fogEnabled && (
           <>
             <span aria-hidden="true">·</span>
@@ -95,7 +124,7 @@ export const ProfilerOverlay: React.FC<ProfilerOverlayProps> = ({
           <span className="text-zinc-100 tabular-nums">{stats.traceMs.toFixed(2)} ms</span>
         </div>
         <div className="flex justify-between">
-          <span className="text-zinc-400">A-Trous Denoise</span>
+          <span className="text-zinc-400">{stats.denoiserLabel} Denoise</span>
           <span className="text-cyan-300 tabular-nums">{stats.denoiseMs.toFixed(2)} ms</span>
         </div>
         <div className="flex justify-between">
@@ -107,6 +136,57 @@ export const ProfilerOverlay: React.FC<ProfilerOverlayProps> = ({
           <span className="text-amber-300 tabular-nums">
             {(stats.raysPerSecond / 1e6).toFixed(2)} MRays/s
           </span>
+        </div>
+      </div>
+
+      {/* VRAM Usage */}
+      <div
+        className="border-t border-white/10 pt-2 mb-2 font-mono text-[11px]"
+        title={vramTooltip}
+      >
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <span className="text-zinc-400">VRAM</span>
+          <span className="text-zinc-100 tabular-nums text-right">
+            {formatBytes(vram.usedBytes)} /{' '}
+            {hasLimit ? `${formatBytes(vram.availableBytes)} (${pctLabel}%)` : 'N/A'}
+          </span>
+        </div>
+        <svg
+          viewBox="0 0 100 4"
+          preserveAspectRatio="none"
+          className="w-full h-1.5 rounded-full overflow-hidden mb-1.5"
+          aria-label="VRAM utilization"
+        >
+          <rect x="0" y="0" width="100" height="4" className="fill-white/10" />
+          {barPercent > 0 && (
+            <rect x="0" y="0" width={barPercent} height="4" className={barFillClass} />
+          )}
+        </svg>
+        <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-zinc-400">
+          <div className="flex justify-between">
+            <span>Targets</span>
+            <span className="text-zinc-300 tabular-nums">
+              {formatBytes(vram.breakdown.renderTargetsBytes)}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span>ReSTIR</span>
+            <span className="text-zinc-300 tabular-nums">
+              {formatBytes(vram.breakdown.restirBytes)}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span>Textures</span>
+            <span className="text-zinc-300 tabular-nums">
+              {formatBytes(vram.breakdown.texturesEnvBytes)}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span>BVH/Mesh</span>
+            <span className="text-zinc-300 tabular-nums">
+              {formatBytes(vram.breakdown.sceneGeometryBytes)}
+            </span>
+          </div>
         </div>
       </div>
 

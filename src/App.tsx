@@ -28,7 +28,8 @@ import {
   updateObjectTransformInBVH,
 } from './engine/bvhBuilder';
 import { parseOBJ } from './engine/objLoader';
-import { PathTracerGL } from './engine/pathTracerGL';
+import { computeCameraBasis, PathTracerBackend } from './engine/pathTracerBackend';
+import { createPathTracerBackend } from './engine/pathTracerFactory';
 import { DecodedHDRI, decodeHDRIFile } from './engine/hdriLoader';
 import {
   computeTextureHash,
@@ -62,7 +63,7 @@ import {
 } from './engine/sceneSerializer';
 import { isMaterialFeatureEnabled, resolveEffectiveMaterial } from './engine/materialUtils';
 import { MAX_RENDER_DIM, resolveTargetResolution } from './engine/resolutionUtils';
-import { estimateEffectiveRaysPerSecond } from './engine/profilerUtils';
+import { createEmptyVramStats, estimateEffectiveRaysPerSecond } from './engine/profilerUtils';
 import { SceneInspectorPanel } from './components/SceneInspectorPanel';
 import { RtmatFeedback } from './components/MaterialPresetLibrary';
 import { RenderSettingsPanel } from './components/RenderSettingsPanel';
@@ -78,6 +79,7 @@ const EMPTY_SCENE_CAMERA: CameraState = {
 };
 
 const DEFAULT_SETTINGS: RenderSettings = {
+  preferredBackend: 'auto',
   resolutionPreset: '854x480',
   customResolution: [1920, 1080],
   bounces: 12,
@@ -95,6 +97,7 @@ const DEFAULT_SETTINGS: RenderSettings = {
   glassCausticsEnabled: true,
   causticIntensity: 1.35,
   enableNEE: true,
+  enableReSTIR: true,
   enableDenoiser: true,
   denoiserStrength: 0.9,
   temporalReprojection: true,
@@ -151,7 +154,7 @@ const INITIAL_UPLOADED_TEXTURES: Record<TextureChannel, UploadedTextureEntry[]> 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const engineRef = useRef<PathTracerGL | null>(null);
+  const engineRef = useRef<PathTracerBackend | null>(null);
   const bvhRef = useRef<BVHBuildResult | null>(null);
   const assetCacheRef = useRef<Map<string, MeshData>>(new Map());
   const frameHistoryRef = useRef<number[]>([]);
@@ -162,6 +165,7 @@ export function App() {
   const textureUseCounterRef = useRef(0);
   const isCameraMovingRef = useRef(false);
   const sahRefitDirtyRef = useRef(false);
+  const bvhBuildSeqRef = useRef(0);
   const motionTimeoutRef = useRef<number | null>(null);
 
   const [activeSceneId, setActiveSceneId] = useState<string>(INITIAL_PRESET.id);
@@ -191,10 +195,14 @@ export function App() {
   const [showLeftPanel, setShowLeftPanel] = useState(true);
   const [showRightPanel, setShowRightPanel] = useState(true);
   const [maxTextureSize, setMaxTextureSize] = useState<number>(MAX_RENDER_DIM);
-  const [glError, setGlError] = useState<string | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [backendNotice, setBackendNotice] = useState<string | null>(null);
+  const [backendRestoreSeq, setBackendRestoreSeq] = useState(0);
   const [contextLost, setContextLost] = useState(false);
 
   const [stats, setStats] = useState<RenderStats>({
+    backend: 'webgl2',
+    denoiserLabel: 'A-Trous',
     globalSampleCount: 0,
     currentRenderTime: 0,
     fps: 0,
@@ -217,6 +225,7 @@ export function App() {
     raysPerSecond: 0,
     frameHistory: [],
     resolution: [854, 480],
+    vram: createEmptyVramStats(),
   });
 
   const cameraRef = useRef(camera);
@@ -240,6 +249,7 @@ export function App() {
   }>({ active: false, startX: 0, startY: 0, lastX: 0, lastY: 0, moved: false });
 
   const rebuildBVH = useCallback(async (sceneObjs: SceneObject[]) => {
+    const buildSeq = ++bvhBuildSeqRef.current;
     sahRefitDirtyRef.current = false;
     for (const obj of sceneObjs) {
       if (obj.meshType === 'custom' && obj.meshAssetUrl && !assetCacheRef.current.has(obj.meshAssetUrl)) {
@@ -256,7 +266,15 @@ export function App() {
       }
     }
 
+    if (buildSeq !== bvhBuildSeqRef.current) {
+      return;
+    }
+
     const result = buildSceneBVH(sceneObjs, assetCacheRef.current, 4);
+    if (buildSeq !== bvhBuildSeqRef.current) {
+      return;
+    }
+
     bvhRef.current = result;
 
     if (engineRef.current) {
@@ -276,6 +294,7 @@ export function App() {
       totalLightArea: result.totalLightArea,
       buildTimeMs: result.buildTimeMs,
       bvhTimeMs: result.bvhTimeMs,
+      vram: engineRef.current ? engineRef.current.getVramStats() : prev.vram,
     }));
   }, []);
 
@@ -283,46 +302,69 @@ export function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    let cancelled = false;
+    setBackendError(null);
+    setContextLost(false);
+
     const onContextLost = (e: Event) => {
       e.preventDefault();
-      setContextLost(true);
+      if (!cancelled) {
+        setContextLost(true);
+      }
     };
     const onContextRestored = () => {
-      setContextLost(false);
-      try {
-        const engine = new PathTracerGL(canvas);
-        engineRef.current = engine;
-        setMaxTextureSize(engine.getMaxTextureSize());
-        if (bvhRef.current) engine.uploadScene(bvhRef.current);
-        if (customHdriRef.current) engine.uploadCustomHDRI(customHdriRef.current);
-        uploadedTexturePixelsRef.current.forEach((rgba, key) => {
-          const [ch, idxStr] = key.split(':');
-          engine.uploadSurfaceTextureLayer(ch as TextureChannel, Number(idxStr), rgba);
-        });
-      } catch (err) {
-        setGlError(err instanceof Error ? err.message : 'Failed to restore WebGL2 context.');
+      if (!cancelled) {
+        setContextLost(false);
+        setBackendRestoreSeq((n) => n + 1);
       }
     };
 
     canvas.addEventListener('webglcontextlost', onContextLost);
     canvas.addEventListener('webglcontextrestored', onContextRestored);
 
-    let cancelled = false;
-    const initTimer = window.setTimeout(() => {
+    const initTimer = window.setTimeout(async () => {
       if (cancelled) return;
       try {
-        const engine = new PathTracerGL(canvas);
+        const res = await createPathTracerBackend(
+          canvas,
+          settings.preferredBackend,
+          (lostMessage) => {
+            if (!cancelled) {
+              engineRef.current = null;
+              setBackendError(`WebGPU device lost: ${lostMessage}`);
+            }
+          }
+        );
         if (cancelled) {
-          engine.dispose();
+          res.backend.dispose();
           return;
         }
-        engineRef.current = engine;
-        setMaxTextureSize(engine.getMaxTextureSize());
+        engineRef.current = res.backend;
+        setBackendError(null);
+        setBackendNotice(res.fallbackReason);
+        setMaxTextureSize(res.backend.getMaxTextureSize());
+        setStats((prev) => ({
+          ...prev,
+          backend: res.backend.backendType,
+          denoiserLabel: res.backend.denoiserLabel,
+          globalSampleCount: 0,
+          vram: res.backend.getVramStats(),
+        }));
+        if (customHdriRef.current) {
+          res.backend.uploadCustomHDRI(customHdriRef.current);
+        }
+        uploadedTexturePixelsRef.current.forEach((rgba, key) => {
+          const [ch, idxStr] = key.split(':');
+          res.backend.uploadSurfaceTextureLayer(ch as TextureChannel, Number(idxStr), rgba);
+        });
         syncResolution();
         rebuildBVH(objectsRef.current);
       } catch (err) {
         if (!cancelled) {
-          setGlError(err instanceof Error ? err.message : 'Failed to initialize WebGL2 path tracer.');
+          setBackendNotice(null);
+          setBackendError(
+            err instanceof Error ? err.message : 'Failed to initialize path tracer backend.'
+          );
         }
       }
     }, 0);
@@ -340,7 +382,7 @@ export function App() {
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [settings.preferredBackend, backendRestoreSeq]);
 
   useEffect(() => {
     let active = true;
@@ -395,7 +437,7 @@ export function App() {
       engine.getMaxTextureSize()
     );
     engine.resize(w, h);
-    setStats((prev) => ({ ...prev, resolution: [w, h] }));
+    setStats((prev) => ({ ...prev, resolution: [w, h], vram: engine.getVramStats() }));
   }, []);
 
   useEffect(() => {
@@ -451,11 +493,12 @@ export function App() {
       lastTime = now;
 
       const engine = engineRef.current;
-      if (engine && bvhRef.current && !contextLost) {
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      if (engine && bvhRef.current && !contextLost && !backendError && !isHidden) {
         const keys = keysPressedRef.current;
         let moveX = 0, moveY = 0, moveZ = 0;
         const speed = (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 10.0 : 4.5) * dt;
-        const basis = PathTracerGL.getCameraBasis(cameraRef.current);
+        const basis = computeCameraBasis(cameraRef.current);
 
         if (keys.has('KeyW')) {
           moveX += basis.forward[0]; moveY += basis.forward[1]; moveZ += basis.forward[2];
@@ -544,6 +587,7 @@ export function App() {
             raysPerSecond,
             frameHistory: [...hist],
             resolution: [resW, resH],
+            vram: engine.getVramStats(),
           }));
         }
       }
@@ -557,7 +601,7 @@ export function App() {
       cancelAnimationFrame(rafId);
       if (swTimerId !== null) window.clearTimeout(swTimerId);
     };
-  }, [contextLost]);
+  }, [contextLost, backendError]);
 
   const handleSelectScene = (sceneId: string) => {
     const preset =
@@ -565,6 +609,7 @@ export function App() {
       savedSnapshots.find((s) => s.id === sceneId);
     if (!preset) return;
     const nextObjects = structuredClone(preset.objects);
+    objectsRef.current = nextObjects;
     setActiveSceneId(preset.id);
     setCustomSceneName(null);
     setObjects(nextObjects);
@@ -573,6 +618,7 @@ export function App() {
     setSettings((prev) => ({
       ...DEFAULT_SETTINGS,
       ...preset.settings,
+      preferredBackend: prev.preferredBackend,
       customHdriName: prev.customHdriName,
       resolutionPreset: prev.resolutionPreset,
       customResolution: prev.customResolution,
@@ -591,6 +637,7 @@ export function App() {
     setCamera(EMPTY_SCENE_CAMERA);
     setSettings((prev) => ({
       ...DEFAULT_SETTINGS,
+      preferredBackend: prev.preferredBackend,
       environmentPreset: 'studio',
       environmentMapIntensity: 1.0,
       customHdriName: prev.customHdriName,
@@ -603,40 +650,41 @@ export function App() {
   };
 
   const handleUpdateMaterial = (id: string, patch: Partial<SceneObject>) => {
-    setObjects((prev) => {
-      const target = prev.find((obj) => obj.id === id);
-      if (!target) return prev;
-      const updated = { ...target, ...patch };
-      const effPrev = resolveEffectiveMaterial(target);
-      const effNext = resolveEffectiveMaterial(updated);
-      const next = prev.map((obj) => (obj.id === id ? updated : obj));
+    const prev = objectsRef.current;
+    const target = prev.find((obj) => obj.id === id);
+    if (!target) return;
 
-      const needsBvhRebuild =
-        effNext.transmissive !== effPrev.transmissive ||
-        (effNext.subsurface > 0.001) !== (effPrev.subsurface > 0.001) ||
-        (effNext.translucency > 0.001) !== (effPrev.translucency > 0.001);
+    const updated = { ...target, ...patch };
+    const effPrev = resolveEffectiveMaterial(target);
+    const effNext = resolveEffectiveMaterial(updated);
+    const next = prev.map((obj) => (obj.id === id ? updated : obj));
+    objectsRef.current = next;
+    setObjects(next);
 
-      if (needsBvhRebuild) {
-        rebuildBVH(next);
-      } else if (engineRef.current) {
-        engineRef.current.updateMaterials(packMaterialBuffer(next));
-        const emissionTouched =
-          effNext.emissionIntensity !== effPrev.emissionIntensity ||
-          (effNext.emissionIntensity > 0.001 &&
-            (effNext.emissionColor !== effPrev.emissionColor ||
-              effNext.focusPower !== effPrev.focusPower));
-        if (emissionTouched && bvhRef.current) {
-          const lightsInfo = rebuildLightsFromBVH(bvhRef.current, next);
-          engineRef.current.updateLights(lightsInfo);
-          setStats((s) => ({
-            ...s,
-            lightCount: lightsInfo.lightCount,
-            totalLightArea: lightsInfo.totalLightArea,
-          }));
-        }
+    const needsBvhRebuild =
+      effNext.transmissive !== effPrev.transmissive ||
+      (effNext.subsurface > 0.001) !== (effPrev.subsurface > 0.001) ||
+      (effNext.translucency > 0.001) !== (effPrev.translucency > 0.001);
+
+    if (needsBvhRebuild) {
+      rebuildBVH(next);
+    } else if (engineRef.current) {
+      engineRef.current.updateMaterials(packMaterialBuffer(next));
+      const emissionTouched =
+        effNext.emissionIntensity !== effPrev.emissionIntensity ||
+        (effNext.emissionIntensity > 0.001 &&
+          (effNext.emissionColor !== effPrev.emissionColor ||
+            effNext.focusPower !== effPrev.focusPower));
+      if (emissionTouched && bvhRef.current) {
+        const lightsInfo = rebuildLightsFromBVH(bvhRef.current, next);
+        engineRef.current.updateLights(lightsInfo);
+        setStats((s) => ({
+          ...s,
+          lightCount: lightsInfo.lightCount,
+          totalLightArea: lightsInfo.totalLightArea,
+        }));
       }
-      return next;
-    });
+    }
   };
 
   const allocateWritableTextureLayer = useCallback((channel: TextureChannel): number => {
@@ -934,41 +982,42 @@ export function App() {
   };
 
   const handleApplyMaterialPreset = (id: string, patch: Partial<SceneObject>) => {
-    setObjects((prev) => {
-      const target = prev.find((obj) => obj.id === id);
-      if (!target) return prev;
-      const updated = { ...target, ...patch };
-      const effPrev = resolveEffectiveMaterial(target);
-      const effNext = resolveEffectiveMaterial(updated);
-      const next = prev.map((obj) => (obj.id === id ? updated : obj));
+    const prev = objectsRef.current;
+    const target = prev.find((obj) => obj.id === id);
+    if (!target) return;
 
-      const needsBvhRebuild =
-        effNext.transmissive !== effPrev.transmissive ||
-        (effNext.subsurface > 0.001) !== (effPrev.subsurface > 0.001) ||
-        (effNext.translucency > 0.001) !== (effPrev.translucency > 0.001) ||
-        (effNext.emissionIntensity > 0.001) !== (effPrev.emissionIntensity > 0.001);
+    const updated = { ...target, ...patch };
+    const effPrev = resolveEffectiveMaterial(target);
+    const effNext = resolveEffectiveMaterial(updated);
+    const next = prev.map((obj) => (obj.id === id ? updated : obj));
+    objectsRef.current = next;
+    setObjects(next);
 
-      if (needsBvhRebuild) {
-        rebuildBVH(next);
-      } else if (engineRef.current) {
-        engineRef.current.updateMaterials(packMaterialBuffer(next));
-        if (
-          bvhRef.current &&
-          (effNext.emissionIntensity !== effPrev.emissionIntensity ||
-            effNext.emissionColor !== effPrev.emissionColor ||
-            effNext.focusPower !== effPrev.focusPower)
-        ) {
-          const lightsInfo = rebuildLightsFromBVH(bvhRef.current, next);
-          engineRef.current.updateLights(lightsInfo);
-          setStats((s) => ({
-            ...s,
-            lightCount: lightsInfo.lightCount,
-            totalLightArea: lightsInfo.totalLightArea,
-          }));
-        }
+    const needsBvhRebuild =
+      effNext.transmissive !== effPrev.transmissive ||
+      (effNext.subsurface > 0.001) !== (effPrev.subsurface > 0.001) ||
+      (effNext.translucency > 0.001) !== (effPrev.translucency > 0.001) ||
+      (effNext.emissionIntensity > 0.001) !== (effPrev.emissionIntensity > 0.001);
+
+    if (needsBvhRebuild) {
+      rebuildBVH(next);
+    } else if (engineRef.current) {
+      engineRef.current.updateMaterials(packMaterialBuffer(next));
+      if (
+        bvhRef.current &&
+        (effNext.emissionIntensity !== effPrev.emissionIntensity ||
+          effNext.emissionColor !== effPrev.emissionColor ||
+          effNext.focusPower !== effPrev.focusPower)
+      ) {
+        const lightsInfo = rebuildLightsFromBVH(bvhRef.current, next);
+        engineRef.current.updateLights(lightsInfo);
+        setStats((s) => ({
+          ...s,
+          lightCount: lightsInfo.lightCount,
+          totalLightArea: lightsInfo.totalLightArea,
+        }));
       }
-      return next;
-    });
+    }
   };
 
   const handleApplyCustomPreset = async (id: string, preset: CustomMaterialPreset) => {
@@ -1148,7 +1197,7 @@ export function App() {
   };
 
   const handleAddObject = (meshType: BuiltinMeshType, customMesh?: MeshData) => {
-    const basis = PathTracerGL.getCameraBasis(camera);
+    const basis = computeCameraBasis(camera);
     const spawnPos: [number, number, number] = [
       Number((camera.position[0] + basis.forward[0] * 3.5).toFixed(2)),
       Number(Math.max(0.75, camera.position[1] + basis.forward[1] * 3.5).toFixed(2)),
@@ -1169,49 +1218,47 @@ export function App() {
       IOR: 1.52,
       dispersion: meshType === 'prism' ? 0.12 : 0.0,
     });
-    setObjects((prev) => {
-      const next = [...prev, newObj];
-      rebuildBVH(next);
-      return next;
-    });
+    const next = [...objectsRef.current, newObj];
+    objectsRef.current = next;
+    setObjects(next);
     setSelectedObjectId(newObj.id);
+    rebuildBVH(next);
   };
 
   const handleDuplicateObject = useCallback((id: string) => {
-    setObjects((prev) => {
-      const source = prev.find((o) => o.id === id);
-      if (!source) return prev;
-      const cloned: SceneObject = {
-        ...structuredClone(source),
-        id: `obj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: `${source.name} Copy`,
-        position: [
-          Number((source.position[0] + 0.85).toFixed(3)),
-          source.position[1],
-          source.position[2],
-        ],
-      };
-      const next = [...prev, cloned];
-      rebuildBVH(next);
-      setSelectedObjectId(cloned.id);
-      return next;
-    });
+    const prev = objectsRef.current;
+    const source = prev.find((o) => o.id === id);
+    if (!source) return;
+    const cloned: SceneObject = {
+      ...structuredClone(source),
+      id: `obj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${source.name} Copy`,
+      position: [
+        Number((source.position[0] + 0.85).toFixed(3)),
+        source.position[1],
+        source.position[2],
+      ],
+    };
+    const next = [...prev, cloned];
+    objectsRef.current = next;
+    setObjects(next);
+    setSelectedObjectId(cloned.id);
+    rebuildBVH(next);
   }, [rebuildBVH]);
 
   const handleDeleteObject = useCallback((id: string) => {
-    setObjects((prev) => {
-      const next = prev.filter((o) => o.id !== id);
-      rebuildBVH(next);
-      return next;
-    });
+    const next = objectsRef.current.filter((o) => o.id !== id);
+    objectsRef.current = next;
+    setObjects(next);
     setSelectedObjectId((curr) => (curr === id ? null : curr));
+    rebuildBVH(next);
   }, [rebuildBVH]);
 
   const handleFrameSelected = useCallback(() => {
     const selId = selectedObjectIdRef.current;
     const target = objectsRef.current.find((o) => o.id === selId);
     if (!target) return;
-    const basis = PathTracerGL.getCameraBasis(cameraRef.current);
+    const basis = computeCameraBasis(cameraRef.current);
     const maxScale = Math.max(target.scale[0], target.scale[1], target.scale[2], 1.0);
     const dist = Math.max(2.6, Math.min(18, maxScale * 2.6));
     const nextCam: CameraState = {
@@ -1323,6 +1370,7 @@ export function App() {
       setCamera(doc.camera);
       setSettings((prev) => ({
         ...doc.settings,
+        preferredBackend: prev.preferredBackend,
         resolutionPreset: prev.resolutionPreset,
         customResolution: prev.customResolution,
         showProfiler: prev.showProfiler,
@@ -1377,7 +1425,7 @@ export function App() {
     const planeH = 2.0 * Math.tan(((settingsRef.current.fieldOfView * Math.PI) / 180) * 0.5);
     const planeW = planeH * aspect;
 
-    const basis = PathTracerGL.getCameraBasis(cameraRef.current);
+    const basis = computeCameraBasis(cameraRef.current);
     const dirX = basis.forward[0] + sx * (planeW * 0.5) * basis.right[0] + sy * (planeH * 0.5) * basis.up[0];
     const dirY = basis.forward[1] + sx * (planeW * 0.5) * basis.right[1] + sy * (planeH * 0.5) * basis.up[1];
     const dirZ = basis.forward[2] + sx * (planeW * 0.5) * basis.right[2] + sy * (planeH * 0.5) * basis.up[2];
@@ -1576,17 +1624,16 @@ export function App() {
           onDragStart={(e) => e.preventDefault()}
           className="flex-1 relative bg-black flex items-center justify-center overflow-hidden select-none [-webkit-user-drag:none]"
         >
-          {glError || contextLost ? (
+          {backendError ? (
             <div className="max-w-md p-5 rounded-lg bg-zinc-900 border border-red-500/40 text-center space-y-2">
               <div className="text-sm font-semibold text-red-400">
-                {contextLost ? 'WebGL2 Context Lost' : 'WebGL2 Path Tracer Unavailable'}
+                Path Tracer Backend Unavailable
               </div>
-              <p className="text-xs text-zinc-400">
-                {contextLost ? 'Attempting to restore GPU rendering context...' : glError}
-              </p>
+              <p className="text-xs text-zinc-400">{backendError}</p>
             </div>
           ) : (
             <canvas
+              key={`${settings.preferredBackend}:${backendRestoreSeq}`}
               ref={canvasRef}
               draggable={false}
               onMouseDown={(e) => e.preventDefault()}
@@ -1600,7 +1647,18 @@ export function App() {
             />
           )}
 
-          {!glError && !contextLost && (
+          {!backendError && contextLost && (
+            <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-30">
+              <div className="max-w-md p-5 rounded-lg bg-zinc-900 border border-amber-500/40 text-center space-y-2">
+                <div className="text-sm font-semibold text-amber-300">GPU Context Lost</div>
+                <p className="text-xs text-zinc-400">
+                  Attempting to restore GPU rendering context...
+                </p>
+              </div>
+            </div>
+          )}
+
+          {!backendError && !contextLost && (
             <ViewportGizmo
               camera={camera}
               fieldOfView={settings.fieldOfView}
@@ -1615,10 +1673,11 @@ export function App() {
             />
           )}
 
-          {settings.showProfiler && !glError && (
+          {settings.showProfiler && !backendError && (
             <ProfilerOverlay
               stats={stats}
               enableNEE={settings.enableNEE}
+              enableReSTIR={settings.enableReSTIR}
               enableDenoiser={settings.enableDenoiser}
               fogEnabled={settings.fogEnabled}
               onClose={() => handleUpdateSettings({ showProfiler: false }, false)}
@@ -1639,6 +1698,7 @@ export function App() {
             selectedObject={selectedObject}
             customPresets={customPresets}
             maxTextureSize={maxTextureSize}
+            backendNotice={backendNotice}
             hdriLoading={hdriLoading}
             hdriError={hdriError}
             onApplyMaterialPreset={handleApplyMaterialPreset}

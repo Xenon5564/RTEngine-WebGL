@@ -34,7 +34,16 @@ export type BuiltinMeshType =
   | 'prism'
   | 'custom';
 
-export type ProceduralTexType = 'none' | 'checker' | 'marble' | 'wood' | 'noise';
+export type ProceduralTexType =
+  | 'none'
+  | 'checker'
+  | 'marble'
+  | 'wood'
+  | 'noise'
+  | 'scratches'
+  | 'grass'
+  | 'gravel'
+  | 'fabric';
 
 export interface SceneObject {
   id: string;
@@ -128,9 +137,13 @@ export interface SceneObject {
   // 3D Procedural Surface Textures (object-space, seam-free)
   proceduralTexType: ProceduralTexType;
   proceduralScale: number;
+  proceduralSeed: number;
   proceduralColor2: string;
   proceduralBump: number;
   proceduralRoughnessMod: number;
+  proceduralDensity?: number;
+  proceduralDetailSize?: number;
+  proceduralIrregularity?: number;
 }
 
 export type ViewType = 0 | 1 | 2 | 3 | 4; // 0: Color, 1: Noise, 2: Sample Prob, 3: Normals, 4: Albedo
@@ -140,6 +153,10 @@ export type ToneMapperType = 'aces' | 'agx' | 'reinhard';
 export type GizmoMode = 'select' | 'translate' | 'rotate' | 'scale';
 
 export type TextureChannel = 'albedo' | 'normal' | 'roughness' | 'metallic';
+
+export type GraphicsBackendType = 'webgpu' | 'webgl2';
+
+export type PreferredBackendType = 'auto' | GraphicsBackendType;
 
 export type ResolutionPreset =
   | '640x360'
@@ -159,6 +176,7 @@ export interface UploadedTextureEntry {
 }
 
 export interface RenderSettings {
+  preferredBackend: PreferredBackendType;
   resolutionPreset: ResolutionPreset;
   customResolution: [number, number];
   bounces: number;
@@ -184,6 +202,7 @@ export interface RenderSettings {
 
   // Optimizations, Temporal & Spatial Denoiser
   enableNEE: boolean;
+  enableReSTIR: boolean;
   enableDenoiser: boolean;
   denoiserStrength: number;
   temporalReprojection: boolean;
@@ -229,7 +248,24 @@ export interface CameraState {
   pitch: number;
 }
 
+export interface VramBreakdown {
+  renderTargetsBytes: number;
+  restirBytes: number;
+  sceneGeometryBytes: number;
+  texturesEnvBytes: number;
+}
+
+export interface VramStats {
+  usedBytes: number;
+  availableBytes: number;
+  limitLabel: string;
+  isEstimatedLimit: boolean;
+  breakdown: VramBreakdown;
+}
+
 export interface RenderStats {
+  backend: GraphicsBackendType;
+  denoiserLabel: string;
   globalSampleCount: number;
   currentRenderTime: number;
   fps: number;
@@ -252,6 +288,7 @@ export interface RenderStats {
   raysPerSecond: number;
   frameHistory: number[];
   resolution: [number, number];
+  vram: VramStats;
 }
 
 export interface RawPrimitive {
